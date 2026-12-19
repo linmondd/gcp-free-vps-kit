@@ -1,0 +1,9 @@
+[Unit]
+Description=GCP Standard Tier Egress Hard Guard (Periodic Check)
+After=network.target local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gcp-egress-guard.sh
+StandardOutput=journal
+StandardError=journal

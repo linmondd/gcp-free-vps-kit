@@ -1,0 +1,17 @@
+[Unit]
+Description=GCP Egress Hard Guard Boot Pre-Check (Fail-Closed)
+DefaultDependencies=no
+Requires=local-fs.target
+RequiresMountsFor=/etc /var/lib/gcp-egress-guard
+After=local-fs.target systemd-journald.service
+Before=network-online.target x-ui.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gcp-egress-guard.sh --boot
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

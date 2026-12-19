@@ -1,0 +1,28 @@
+# Runtime configs, secrets, keys, QR images
+config.env
+config.env.*
+!config.env.example
+.env
+.env.*
+local/
+credentials.txt
+ssh_config
+*.png
+*.key
+*.pem
+id_ed25519*
+id_rsa*
+*.sqlite*
+*.bak
+*.tmp
+
+# macOS Widget build artifacts & runtime cache
+mac-widget/cache/
+mac-widget/build/
+*.app/
+*.log
+
+# OS & Python cache
+.DS_Store
+__pycache__/
+*.pyc

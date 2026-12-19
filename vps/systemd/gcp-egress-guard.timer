@@ -1,0 +1,11 @@
+[Unit]
+Description=Run GCP Egress Hard Guard every 15 seconds
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=gcp-egress-guard.service
+
+[Install]
+WantedBy=timers.target
