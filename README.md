@@ -100,6 +100,23 @@ gcloud auth login
 
 </details>
 
+<details>
+<summary><b>🪟 Windows 用户（推荐 WSL2 或网页 Cloud Shell）</b></summary>
+
+本工具包的脚本依赖 Bash、`chmod 600` 私钥权限与 Python `fcntl` 文件锁，**请勿直接在 CMD / PowerShell 中运行，也不推荐用 Git Bash**。推荐二选一：
+
+1. **方式一：WSL2（Ubuntu，最推荐，长期运维方便）**
+   - 以管理员身份打开 PowerShell，运行 `wsl --install` 并按提示重启电脑，打开 Ubuntu 终端。
+   - 用 `apt` 安装 `jq`、`qrencode`、`openssh-client`、`curl`、`python3`、`openssl`，再按 [Google Cloud 官方文档](https://cloud.google.com/sdk/docs/install#deb) 安装 `google-cloud-cli`。
+   - 登录账号时若无法自动弹出浏览器，请改用：`gcloud auth login --no-launch-browser`（复制终端链接到 Windows 浏览器点确认，再把授权码贴回终端）。
+   - **关键红线**：下一步请把仓库克隆到 WSL 自己的 Linux 目录（例如 `~/gcp-free-vps-kit`），**不要放到 `/mnt/c/...` 等 Windows 盘符目录**，否则 `chmod 600` 不生效，SSH 私钥会因权限过宽被拒连。
+   - 小技巧：生成二维码后在 WSL2 中运行 `explorer.exe ./local` 可直接打开文件夹查看 PNG；运行 `./scripts/open_panel.sh` 后，直接用 Windows 浏览器（Chrome / Edge）访问终端打印的 `http://127.0.0.1:<端口>/...` 即可打开 3X-UI 后台。
+2. **方式二：Google Cloud Shell（免安装最快建机）**
+   - 直接登录 [Google Cloud Console](https://console.cloud.google.com/)，点击右上角 **Cloud Shell** 图标打开网页终端执行 `./deploy.sh`。
+   - 完成后复制终端打印的 `vless://...` 链接即可导入客户端，并记得自行妥善备份 `./local/` 中的凭据与密钥。
+
+</details>
+
 > [!TIP]
 > 开始前请确认你已经在 [Google Cloud Console](https://console.cloud.google.com/) 开通了**结算账号**（Billing Account），且账户状态正常。
 
@@ -137,6 +154,7 @@ cd gcp-free-vps-kit
 
 - **iPhone / iPad（Shadowrocket 小火箭）**：打开小火箭 → 在 **「首页」** 点右上角 **`+`** 或扫码按钮 → 扫描终端里打印的二维码，或者直接识别图片 `./local/shadowrocket-vless-qr.png`。
 - **Android（v2rayNG）**：打开 v2rayNG → 右上角 **`+`** → **「扫描二维码」**，扫终端或 PNG 图片即可。
+- **Windows 电脑端（v2rayN / Clash Verge Rev / Hiddify）**：Windows 没有小火箭，`--open-shadowrocket` 也仅限 macOS；直接复制终端输出的 `vless://...` 链接，在 **v2rayN** 主界面按 **`Ctrl + V`** 即可一键粘贴导入。
 - **Mac 版小火箭（Apple Silicon M 系列 Mac）**：运行下面一行命令会自动拉起导入，或者把终端里输出的 `vless://...` 链接粘贴到小火箭 **「首页」**：
 
 ```bash
@@ -170,6 +188,8 @@ bash mac-widget/build.sh
 
 > [!NOTE]
 > 到达 `190 GiB` 时，服务器本身**只记日志**；桌面弹窗提醒需要安装这个可选的 `mac-widget` 才会触发。弹窗由系统 `osascript` 发出，macOS 可能将其归属为 **「脚本编辑器（Script Editor）」**，首次使用请到 **「系统设置 → 通知」** 中允许它发送通知。
+>
+> *(Windows / Linux 用户无法安装 `mac-widget`，日常直接运行 `./scripts/check_status.sh` 即可查看同样的红线体检、流量与预估账单。)*
 
 ---
 
