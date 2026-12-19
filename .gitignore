@@ -1,9 +1,12 @@
 # Runtime configs, secrets, keys, QR images
 config.env
 config.env.*
+*.env
 !config.env.example
 .env
 .env.*
+*.cred.*
+.cred.*
 local/
 credentials.txt
 ssh_config
@@ -15,6 +18,7 @@ id_rsa*
 *.sqlite*
 *.bak
 *.tmp
+*.tmp.*
 
 # macOS Widget build artifacts & runtime cache
 mac-widget/cache/

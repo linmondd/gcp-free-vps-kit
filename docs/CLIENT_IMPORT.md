@@ -35,7 +35,7 @@
 ./scripts/generate_qr.sh --open-shadowrocket
 ```
 
-或者复制 `./scripts/generate_qr.sh` 打印出来的 `open -a Shadowrocket 'vless://...'` 命令到终端执行。
+脚本会打印一行 `vless://...` 分享链接；需要手动唤起时，把该链接放入 `open -a Shadowrocket '<粘贴URI>'` 即可。
 
 ### 方式 B：剪贴板自动识别导入
 
@@ -84,4 +84,4 @@
 1. **检查客户端“允许不安全”是否误开**，必须关闭。
 2. **检查是否有多个代理软件冲突**：在开启小火箭前，先退出原本在运行的 Clash / Mihomo / 其他 VPN 工具。
 3. **检查 200 GiB 熔断线是否触发，或临时 IP 是否在重启后变化**：在终端执行 `./scripts/check_status.sh` 核对；若使用的是临时 IP（`ephemeral`）且停机重启后 IP 变了，执行 `./scripts/generate_qr.sh --refresh-ip` 重新扫码即可。
-4. **检查云防火墙与 3X-UI 运行状态**：通过 `./scripts/check_status.sh` 确认 `allow-proxy-443` 放行了 `443` 且 `3X-UI` 为 `active`。
+4. **检查云防火墙与 3X-UI 运行状态**：`./scripts/check_status.sh` 会核对实例、磁盘、网络、流量守护与 3X-UI 运行状态，但不检查防火墙规则；如怀疑 `allow-proxy-443` 丢失，可运行 `gcloud compute firewall-rules describe allow-proxy-443 --project=<项目ID>` 单独核对。

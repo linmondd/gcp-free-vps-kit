@@ -3,7 +3,9 @@ Description=GCP Egress Hard Guard Boot Pre-Check (Fail-Closed)
 DefaultDependencies=no
 Requires=local-fs.target
 RequiresMountsFor=/etc /var/lib/gcp-egress-guard
-After=local-fs.target systemd-journald.service
+# nftables must finish its boot-time flush before the guard installs rules.
+# DefaultDependencies is intentionally unchanged; no blocking time-sync dependency.
+After=local-fs.target systemd-journald.service nftables.service
 Before=network-online.target x-ui.service
 
 [Service]

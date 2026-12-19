@@ -4,9 +4,9 @@
 
 ## 功能
 
-- **本月出站流量油表**：实时读取服务器网卡 `tx_bytes`（与 GCP 账单同口径），显示 `已用量 / 200 GiB` 与百分比进度条。
-- **双层阈值桌面通知**：到达 `190 GiB` 预警线或 `200 GiB` 断代理线时，通过 macOS 原生系统通知弹窗提醒（按自然月自动去重）。
-- **防反撸 4 项红线体检**：自动校验机房是否在美西/美中/美东免费区、机型是否为非抢占 `e2-micro`、网络层级是否为 `STANDARD`、磁盘与快照是否超标、是否存在闲置静态 IP。
+- **本月出站流量油表**：读取单机主网卡出站 `tx_bytes`，显示 `已用量 / 200 GiB` 与百分比进度条。这是包含系统与 IAP 开销的保守单机估算，并非 GCP 账单同口径；200 GiB 免费池由整个结算账号共享。
+- **双层阈值桌面通知**：到达 `190 GiB` 预警线或 `200 GiB` 断代理线时弹窗提醒（按项目、实例、自然月与告警类型自动去重）。通知由 `osascript` 发出，macOS 可能将其归属为“脚本编辑器（Script Editor）”，请到“系统设置 → 通知”中允许其通知。
+- **计费红线体检**：覆盖免费区、机型、是否抢占、磁盘类型、磁盘容量、快照、网络层级与静态 IP 状态等免费层/计费项；不检查防火墙规则、面板 `127.0.0.1` 绑定或 `2096` 端口暴露，这些安全控制由 `deploy.sh` / `install_3xui.sh` 负责。
 - **一键日常操作**：
   - 顶部 `↻` 手动实时刷新（带状态反馈条）
   - 一键打开 GCP 官方 SKU 账单报表 / 赠金明细
@@ -34,10 +34,13 @@ bash mac-widget/build.sh --check-only
 ## 退出与卸载
 
 - **仅本次退出**：点击组件右下角「退出监控」。
-- **彻底关闭开机自启并卸载**：
+- **彻底关闭开机自启并卸载**（也可运行 `bash mac-widget/build.sh --uninstall`）：
 
 ```bash
 launchctl bootout "gui/$(id -u)/com.gcpfreevps.monitor" 2>/dev/null || true
 rm -f ~/Library/LaunchAgents/com.gcpfreevps.monitor.plist
 rm -rf ~/Applications/GCPVPSMonitor.app
+defaults delete com.gcpfreevps.monitor 2>/dev/null || true
 ```
+
+脚本不会自动删除历史采集缓存 `mac-widget/cache/`；确认不再需要后可由你手动清理。

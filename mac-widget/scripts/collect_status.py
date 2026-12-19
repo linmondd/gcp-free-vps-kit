@@ -3,16 +3,24 @@
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
+import fcntl
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 FREE_REGIONS = {"us-west1", "us-central1", "us-east1"}
 
@@ -25,6 +33,39 @@ LOCAL_DIR = REPO_ROOT / "local"
 CRED_FILE = LOCAL_DIR / "credentials.txt"
 SSH_CONFIG = LOCAL_DIR / "ssh_config"
 SSH_HOST = "gcp-free-vps"
+ACTIVE_CHILDREN: set[int] = set()
+ACTIVE_CHILDREN_LOCK = threading.Lock()
+CANCEL_EVENT = threading.Event()
+
+
+def derive_local_dir(config_path: Path) -> Path:
+    default = (REPO_ROOT / "config.env").resolve()
+    selected = config_path.expanduser().resolve()
+    if selected == default:
+        return REPO_ROOT / "local"
+    name = selected.name
+    if name.endswith(".env"):
+        name = name[:-4]
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", name).strip(".") or "config"
+    digest = hashlib.sha256(str(selected).encode("utf-8")).hexdigest()[:10]
+    return REPO_ROOT / "local" / f"{stem}-{digest}"
+
+
+def configure_paths(config_arg: Optional[str], local_arg: Optional[str]) -> None:
+    global CONFIG_FILE, LOCAL_DIR, CRED_FILE, SSH_CONFIG, CACHE_DIR, CACHE_FILE
+    raw_config = config_arg or os.environ.get("GCP_VPS_CONFIG") or str(REPO_ROOT / "config.env")
+    CONFIG_FILE = Path(raw_config).expanduser().resolve()
+    if local_arg:
+        LOCAL_DIR = Path(local_arg).expanduser().resolve()
+    else:
+        LOCAL_DIR = derive_local_dir(CONFIG_FILE)
+    CRED_FILE = LOCAL_DIR / "credentials.txt"
+    SSH_CONFIG = LOCAL_DIR / "ssh_config"
+    if LOCAL_DIR == (REPO_ROOT / "local").resolve():
+        CACHE_DIR = WIDGET_DIR / "cache"
+    else:
+        CACHE_DIR = LOCAL_DIR / "cache"
+    CACHE_FILE = CACHE_DIR / "latest_status.json"
 
 
 def find_gcloud() -> str:
@@ -47,8 +88,10 @@ def find_gcloud() -> str:
 
 GCLOUD_BIN = find_gcloud()
 ENV = os.environ.copy()
-ENV["PATH"] = os.pathsep.join([
-    str(Path(GCLOUD_BIN).parent) if "/" in GCLOUD_BIN else "",
+path_entries = []
+if "/" in GCLOUD_BIN:
+    path_entries.append(str(Path(GCLOUD_BIN).parent))
+path_entries.extend([
     "/opt/homebrew/share/google-cloud-sdk/bin",
     "/usr/local/share/google-cloud-sdk/bin",
     str(Path.home() / "google-cloud-sdk/bin"),
@@ -59,43 +102,125 @@ ENV["PATH"] = os.pathsep.join([
     "/sbin",
     "/usr/sbin",
 ])
+ENV["PATH"] = os.pathsep.join(path_entries)
 
 
 def parse_kv_file(path: Path) -> dict[str, str]:
+    """Read strict KEY=VALUE files without executing shell content."""
     data: dict[str, str] = {}
     if not path.exists():
         return data
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
+        line = raw.strip().strip("\r")
         if not line or line.startswith("#") or "=" not in line:
             continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-            v = v[1:-1]
-        data[k] = v
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            data[key] = value
     return data
 
 
-def load_settings() -> dict[str, str]:
-    cfg = parse_kv_file(CONFIG_FILE)
+def load_settings(config_path: Optional[Path] = None) -> dict[str, str]:
+    selected = config_path or CONFIG_FILE
+    cfg = parse_kv_file(selected)
     cred = parse_kv_file(CRED_FILE)
-    merged = {**cfg, **cred}
+
+    def setting(key: str, default: str = "") -> str:
+        if key in os.environ and os.environ[key].strip():
+            return os.environ[key].strip()
+        if key in cfg and cfg[key] != "":
+            return cfg[key]
+        return cred.get(key, default)
+
     return {
-        "project_id": merged.get("GCP_PROJECT_ID", ""),
-        "billing_account": merged.get("GCP_BILLING_ACCOUNT_ID", ""),
-        "zone": merged.get("GCP_ZONE", "us-west1-b"),
-        "instance_name": merged.get("VM_NAME", ""),
-        "credit_note": cfg.get("CREDIT_NOTE", "Always Free + 可选月度赠金"),
-        "warn_gib_cfg": cfg.get("WARN_GIB", "190"),
-        "limit_gib_cfg": cfg.get("LIMIT_GIB", "200"),
+        "project_id": setting("GCP_PROJECT_ID"),
+        "billing_account": setting("GCP_BILLING_ACCOUNT_ID"),
+        "zone": setting("GCP_ZONE", "us-west1-b"),
+        "instance_name": setting("VM_NAME"),
+        "credit_note": setting("CREDIT_NOTE", "若账户有月度赠金可抵扣"),
+        "warn_gib_cfg": setting("WARN_GIB", "190"),
+        "limit_gib_cfg": setting("LIMIT_GIB", "200"),
     }
 
 
-def run_cmd(cmd: list[str], timeout: int = 25) -> tuple[int, str, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=timeout)
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+def parse_rfc3339(value: str, errors: Optional[list] = None) -> Optional[datetime]:
+    """Parse RFC 3339 timestamps on Python 3.9, including short fractions."""
+    try:
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        match = re.search(r"\.(\d+)([+-]\d{2}:\d{2})?$", text)
+        if match:
+            fraction = (match.group(1) + "000000")[:6]
+            text = text[:match.start(1)] + fraction + text[match.end(1):]
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            raise ValueError("timezone offset is required")
+        return parsed
+    except (AttributeError, ValueError) as exc:
+        message = f"无法解析 RFC 3339 时间 {value!r}: {exc}"
+        if errors is not None:
+            errors.append(message)
+        else:
+            print(message, file=sys.stderr)
+        return None
+
+
+def terminate_process_group(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def terminate_active_children() -> None:
+    with ACTIVE_CHILDREN_LOCK:
+        pids = list(ACTIVE_CHILDREN)
+    for pid in pids:
+        terminate_process_group(pid)
+
+
+def handle_sigterm(_signum, _frame) -> None:
+    CANCEL_EVENT.set()
+    terminate_active_children()
+    os._exit(143)
+
+
+def run_cmd(cmd: list[str], timeout: float = 25) -> tuple[int, str, str]:
+    if CANCEL_EVENT.is_set():
+        raise RuntimeError("collection cancelled")
+    with ACTIVE_CHILDREN_LOCK:
+        if CANCEL_EVENT.is_set():
+            raise RuntimeError("collection cancelled")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=ENV,
+            start_new_session=True,
+        )
+        ACTIVE_CHILDREN.add(proc.pid)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        terminate_process_group(proc.pid)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        with ACTIVE_CHILDREN_LOCK:
+            ACTIVE_CHILDREN.discard(proc.pid)
+    return proc.returncode, stdout.strip(), stderr.strip()
 
 
 def fetch_instance(project_id: str, zone: str, instance_name: str) -> dict:
@@ -108,49 +233,115 @@ def fetch_instance(project_id: str, zone: str, instance_name: str) -> dict:
     return json.loads(out)
 
 
-def fetch_disk(project_id: str, zone: str, instance_name: str) -> dict:
+def fetch_disks(project_id: str, zone: str, inst_data: dict) -> list:
+    disks = []
+    for attached in inst_data.get("disks", []):
+        if CANCEL_EVENT.is_set():
+            raise RuntimeError("collection cancelled")
+        source = attached.get("source", "") if isinstance(attached, dict) else ""
+        if not source:
+            raise RuntimeError("attached disk has no source")
+        disk_name = source.rsplit("/", 1)[-1]
+        rc, out, err = run_cmd([
+            GCLOUD_BIN, "compute", "disks", "describe", disk_name,
+            f"--zone={zone}", f"--project={project_id}", "--format=json",
+        ])
+        if rc != 0:
+            raise RuntimeError(f"disk describe failed for {disk_name}: {err}")
+        disks.append(json.loads(out))
+    return disks
+
+
+def summarize_disks(disks: list) -> tuple[str, int]:
+    disk_types = []
+    total_size = 0
+    for disk in disks:
+        raw_type = disk.get("type", disk.get("diskType", ""))
+        disk_type = raw_type.split("/")[-1] or "unknown"
+        disk_types.append(disk_type)
+        raw_size = disk.get("sizeGb", disk.get("diskSizeGb", 0))
+        if not str(raw_size).isdigit():
+            raise ValueError(f"invalid disk size: {raw_size!r}")
+        total_size += int(raw_size)
+    return ",".join(disk_types) if disk_types else "unknown", total_size
+
+
+def parse_service_active(value: str) -> Optional[bool]:
+    lowered = value.strip().lower()
+    if lowered == "active":
+        return True
+    if lowered in ("inactive", "failed"):
+        return False
+    return None
+
+
+def normalize_usage_month(
+    raw_month: str,
+    used_bytes: int,
+    warned: int,
+    tripped: int,
+    current_month_utc: str,
+) -> tuple[str, int, int, int, Optional[str]]:
+    if raw_month < current_month_utc:
+        return current_month_utc, 0, 0, 0, None
+    if raw_month > current_month_utc:
+        warning = (
+            f"VPS 状态月份 {raw_month} 晚于本机 UTC 月份 {current_month_utc}，"
+            "保留 VPS 原始用量，请检查本机时钟偏差"
+        )
+        return raw_month, used_bytes, warned, tripped, warning
+    return raw_month, used_bytes, warned, tripped, None
+
+
+def fetch_addresses(project_id: str) -> list:
     rc, out, err = run_cmd([
-        GCLOUD_BIN, "compute", "disks", "describe", instance_name,
-        f"--zone={zone}", f"--project={project_id}", "--format=json",
-    ])
-    if rc != 0:
-        raise RuntimeError(f"disk describe failed: {err}")
-    return json.loads(out)
-
-
-def fetch_addresses_and_snapshots(project_id: str) -> tuple[list, list]:
-    rc1, out1, err1 = run_cmd([
         GCLOUD_BIN, "compute", "addresses", "list",
         f"--project={project_id}", "--format=json",
     ], timeout=15)
-    if rc1 != 0:
-        raise RuntimeError(f"addresses list failed: {err1}")
-    rc2, out2, err2 = run_cmd([
+    if rc != 0:
+        raise RuntimeError(f"addresses list failed: {err}")
+    data = json.loads(out)
+    if not isinstance(data, list):
+        raise RuntimeError("addresses list returned unexpected JSON shape")
+    return data
+
+
+def fetch_snapshots(project_id: str) -> list:
+    rc, out, err = run_cmd([
         GCLOUD_BIN, "compute", "snapshots", "list",
         f"--project={project_id}", "--format=json",
     ], timeout=15)
-    if rc2 != 0:
-        raise RuntimeError(f"snapshots list failed: {err2}")
-    return json.loads(out1), json.loads(out2)
+    if rc != 0:
+        raise RuntimeError(f"snapshots list failed: {err}")
+    data = json.loads(out)
+    if not isinstance(data, list):
+        raise RuntimeError("snapshots list returned unexpected JSON shape")
+    return data
 
 
 def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
     if not SSH_CONFIG.exists():
         raise RuntimeError(f"ssh_config missing: {SSH_CONFIG}")
     remote_cmd = (
-        "sudo cat /var/lib/gcp-egress-guard/state; "
+        "echo '---STATE---'; "
+        "STATE=/var/lib/gcp-egress-guard/state; "
+        "STATE_OUT=$(sudo cat \"$STATE\" 2>&1); STATE_RC=$?; "
+        "printf '%s\\n' \"$STATE_OUT\"; "
+        "echo \"__STATE_RC__=$STATE_RC\"; "
         "echo '---CONF---'; "
         "sudo grep -E '^(WARN_BYTES|LIMIT_BYTES)=' /etc/gcp-egress-guard.conf || true; "
         "echo '---MEM---'; "
         "free -m; "
         "echo '---SVC---'; "
-        "echo XUI=$(systemctl is-active x-ui 2>/dev/null || echo unknown); "
-        "echo GUARD=$(systemctl is-active gcp-egress-guard.timer 2>/dev/null || echo unknown)"
+        "echo XUI=$(systemctl is-active x-ui 2>/dev/null || true); "
+        "echo GUARD=$(systemctl is-active gcp-egress-guard.timer 2>/dev/null || true)"
     )
     last_err = "ssh failed"
     rc = 1
     out = ""
     for attempt in range(2):
+        if CANCEL_EVENT.is_set():
+            raise RuntimeError("collection cancelled")
         try:
             rc, out, err = run_cmd([
                 "/usr/bin/ssh", "-F", str(SSH_CONFIG),
@@ -166,28 +357,41 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
         except subprocess.TimeoutExpired:
             rc = 124
             last_err = "ssh command timed out after 25s"
-        if attempt == 0:
-            time.sleep(1.0)
+        if CANCEL_EVENT.is_set():
+            raise RuntimeError("collection cancelled")
+        if attempt == 0 and CANCEL_EVENT.wait(1.0):
+            break
+    if CANCEL_EVENT.is_set():
+        raise RuntimeError("collection cancelled")
     if rc != 0:
         raise RuntimeError(last_err)
 
     info: dict = {
         "month_utc": "",
-        "used_bytes": 0,
+        "used_bytes": None,
         "warn_bytes": default_warn_bytes,
         "limit_bytes": default_limit_bytes,
-        "warned": 0,
-        "tripped": 0,
-        "mem_used_mb": 0,
-        "mem_total_mb": 0,
-        "swap_used_mb": 0,
-        "swap_total_mb": 0,
-        "xui_active": False,
-        "guard_active": False,
+        "warned": None,
+        "tripped": None,
+        "restore_pending": None,
+        "mem_used_mb": None,
+        "mem_total_mb": None,
+        "swap_used_mb": None,
+        "swap_total_mb": None,
+        "xui_active": None,
+        "guard_active": None,
+        "state_ok": False,
+        "state_error": "state corrupt: missing state section",
     }
-    section = "STATE"
-    for line in out.splitlines():
-        line = line.strip()
+    state_values = {}
+    state_output = []
+    state_rc = None
+    section = ""
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if line == "---STATE---":
+            section = "STATE"
+            continue
         if line == "---CONF---":
             section = "CONF"
             continue
@@ -197,67 +401,166 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
         if line == "---SVC---":
             section = "SVC"
             continue
-        if section == "STATE" and "=" in line:
-            k, v = line.split("=", 1)
-            if k == "MONTH_UTC":
-                info["month_utc"] = v
-            elif k == "USED_BYTES" and v.isdigit():
-                info["used_bytes"] = int(v)
-            elif k == "WARNED" and v.isdigit():
-                info["warned"] = int(v)
-            elif k == "TRIPPED" and v.isdigit():
-                info["tripped"] = int(v)
-        elif section == "CONF" and line.startswith("WARN_BYTES="):
-            val = line.split("=", 1)[1].strip()
-            if val.isdigit():
-                info["warn_bytes"] = int(val)
-        elif section == "CONF" and line.startswith("LIMIT_BYTES="):
-            val = line.split("=", 1)[1].strip()
-            if val.isdigit():
-                info["limit_bytes"] = int(val)
+        if section == "STATE":
+            if line.startswith("__STATE_RC__="):
+                raw_rc = line.split("=", 1)[1]
+                if raw_rc.isdigit():
+                    state_rc = int(raw_rc)
+                continue
+            state_output.append(line)
+            if "=" in line:
+                key, value = line.split("=", 1)
+                if key in ("MONTH_UTC", "USED_BYTES", "WARNED", "TRIPPED", "RESTORE_PENDING"):
+                    state_values[key] = value.strip()
+        elif section == "CONF" and line.startswith(("WARN_BYTES=", "LIMIT_BYTES=")):
+            key, value = line.split("=", 1)
+            if value.strip().isdigit() and int(value.strip()) > 0:
+                info["warn_bytes" if key == "WARN_BYTES" else "limit_bytes"] = int(value.strip())
         elif section == "MEM":
-            if line.startswith("Mem:"):
+            if line.startswith(("Mem:", "Swap:")):
                 parts = re.split(r"\s+", line)
-                if len(parts) >= 3:
-                    info["mem_total_mb"] = int(parts[1])
-                    info["mem_used_mb"] = int(parts[2])
-            elif line.startswith("Swap:"):
-                parts = re.split(r"\s+", line)
-                if len(parts) >= 3:
-                    info["swap_total_mb"] = int(parts[1])
-                    info["swap_used_mb"] = int(parts[2])
+                if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                    prefix = "mem" if parts[0] == "Mem:" else "swap"
+                    info[f"{prefix}_total_mb"] = int(parts[1])
+                    info[f"{prefix}_used_mb"] = int(parts[2])
         elif section == "SVC":
             if line.startswith("XUI="):
-                info["xui_active"] = (line.split("=", 1)[1] == "active")
+                info["xui_active"] = parse_service_active(line.split("=", 1)[1])
             elif line.startswith("GUARD="):
-                info["guard_active"] = (line.split("=", 1)[1] == "active")
+                info["guard_active"] = parse_service_active(line.split("=", 1)[1])
+
+    required = {"MONTH_UTC", "USED_BYTES", "WARNED", "TRIPPED"}
+    restore_raw = state_values.get("RESTORE_PENDING", "0")
+    if state_rc is None:
+        info["state_error"] = "state corrupt: missing __STATE_RC__ marker"
+    elif state_rc != 0:
+        detail = " ".join(state_output).strip()
+        lowered = detail.lower()
+        if "no such file" in lowered or "not found" in lowered:
+            category = "missing"
+        elif "permission denied" in lowered:
+            category = "permission-denied"
+        else:
+            category = "unreadable"
+        info["state_error"] = f"state {category}: sudo cat exited {state_rc}: {detail or 'no diagnostic output'}"
+    elif not required.issubset(state_values):
+        missing = ", ".join(sorted(required - set(state_values)))
+        info["state_error"] = f"state corrupt: missing required fields: {missing}"
+    elif not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", state_values["MONTH_UTC"]):
+        info["state_error"] = "state corrupt: invalid MONTH_UTC"
+    elif any(not state_values.get(key, "").isdigit() for key in ("USED_BYTES", "WARNED", "TRIPPED")):
+        info["state_error"] = "state corrupt: numeric fields must be non-negative integers"
+    elif state_values["WARNED"] not in ("0", "1") or state_values["TRIPPED"] not in ("0", "1"):
+        info["state_error"] = "state corrupt: WARNED/TRIPPED must be 0 or 1"
+    elif restore_raw not in ("0", "1"):
+        info["state_error"] = "state corrupt: RESTORE_PENDING must be 0 or 1"
+    elif info["warn_bytes"] > info["limit_bytes"]:
+        info["state_error"] = "remote WARN_BYTES exceeds LIMIT_BYTES"
+    else:
+        info.update({
+            "month_utc": state_values["MONTH_UTC"],
+            "used_bytes": int(state_values["USED_BYTES"]),
+            "warned": int(state_values["WARNED"]),
+            "tripped": int(state_values["TRIPPED"]),
+            "restore_pending": int(restore_raw),
+            "state_ok": True,
+            "state_error": "",
+        })
     return info
 
 
+def collect_futures(pool, future_names: dict, timeout: float) -> tuple[dict, dict]:
+    """Harvest completed work without waiting for timed-out worker threads."""
+    results = {}
+    failures = {}
+    done, not_done = concurrent.futures.wait(future_names, timeout=timeout)
+    for future in done:
+        name = future_names[future]
+        try:
+            results[name] = future.result()
+        except Exception as exc:
+            failures[name] = exc
+    if not_done:
+        CANCEL_EVENT.set()
+        terminate_active_children()
+    for future in not_done:
+        future.cancel()
+        failures[future_names[future]] = TimeoutError(f"collection timed out after {timeout:g}s")
+    pool.shutdown(wait=False, cancel_futures=True)
+    return results, failures
+
+
 def atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".status.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, path)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    lock_path = path.with_name(path.name + ".lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.fchmod(lock_fd, 0o600)
+    tmp_name = ""
+    with os.fdopen(lock_fd, "w") as lock_file:
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"timed out waiting for cache lock: {lock_path}")
+                time.sleep(0.05)
+        try:
+            if path.exists():
+                try:
+                    current = json.loads(path.read_text(encoding="utf-8"))
+                    current_time = (
+                        parse_rfc3339(current.get("updated_iso", ""), [])
+                        if isinstance(current, dict) else None
+                    )
+                    incoming_time = parse_rfc3339(data.get("updated_iso", ""), [])
+                    if (
+                        isinstance(current, dict)
+                        and current.get("cache_scope") == data.get("cache_scope")
+                        and current_time and incoming_time and current_time > incoming_time
+                    ):
+                        return
+                except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+                    pass
+            fd, tmp_name = tempfile.mkstemp(prefix=".status.", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(data, output, ensure_ascii=False, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(tmp_name, path)
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def main() -> int:
-    settings = load_settings()
+    CANCEL_EVENT.clear()
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="Path to config.env (or set GCP_VPS_CONFIG)")
+    parser.add_argument("--local-dir", help="Override per-profile local directory")
+    args = parser.parse_args()
+    configure_paths(args.config, args.local_dir)
+    settings = load_settings(CONFIG_FILE)
     now_utc = datetime.now(timezone.utc)
     month_start = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     next_month_start = (month_start + timedelta(days=32)).replace(day=1)
     hours_in_month = (next_month_start - month_start).total_seconds() / 3600.0
     days_until_utc_reset = max(0.0, (next_month_start - now_utc).total_seconds() / 86400.0)
 
-    warn_gib_default = float(settings["warn_gib_cfg"] or 190)
-    limit_gib_default = float(settings["limit_gib_cfg"] or 200)
+    try:
+        warn_gib_default = float(settings["warn_gib_cfg"] or 190)
+        limit_gib_default = float(settings["limit_gib_cfg"] or 200)
+        if not math.isfinite(warn_gib_default) or not math.isfinite(limit_gib_default):
+            raise ValueError("WARN_GIB/LIMIT_GIB must be finite numbers")
+        if warn_gib_default <= 0 or limit_gib_default <= 0 or warn_gib_default > limit_gib_default:
+            raise ValueError("WARN_GIB/LIMIT_GIB must be > 0 and WARN_GIB <= LIMIT_GIB")
+    except ValueError as exc:
+        print(f"配置错误：{exc}", file=sys.stderr)
+        return 2
     default_warn_bytes = int(warn_gib_default * (1024 ** 3))
     default_limit_bytes = int(limit_gib_default * (1024 ** 3))
 
@@ -277,7 +580,7 @@ def main() -> int:
             "free_region_ok": False,
             "instance_name": instance_name or "unconfigured",
             "billing_account": billing_account,
-            "vm_status": "UNCONFIGURED",
+            "vm_status": "UNKNOWN",
             "machine_type": "-",
             "provisioning_model": "-",
             "network_tier": "-",
@@ -286,32 +589,41 @@ def main() -> int:
             "static_ip_count": 0,
             "unused_static_ip_count": 0,
             "disk_type": "-",
-            "disk_size_gb": 0,
+            "disk_size_gb": None,
             "snapshot_count": 0,
+            "addr_snap_ok": False,
+            "addr_ok": False,
+            "snap_ok": False,
+            "disks_ok": False,
             "ssh_ok": False,
-            "xui_active": False,
-            "guard_active": False,
+            "state_ok": False,
+            "xui_active": None,
+            "guard_active": None,
             "month_utc": now_utc.strftime("%Y-%m"),
-            "used_bytes": 0,
-            "used_gib": 0.0,
+            "used_bytes": None,
+            "used_gib": None,
             "warn_bytes": default_warn_bytes,
             "warn_gib": warn_gib_default,
             "limit_bytes": default_limit_bytes,
             "limit_gib": limit_gib_default,
-            "free_pool_gib": 200.0,
+            "free_pool_gib": None,
             "days_until_utc_reset": round(days_until_utc_reset, 1),
-            "mem_used_mb": 0,
-            "mem_total_mb": 0,
-            "swap_used_mb": 0,
-            "swap_total_mb": 0,
-            "warned": 0,
-            "tripped": 0,
-            "overage_gib": 0.0,
-            "overage_usd": 0.0,
-            "est_ip_usd_so_far": 0.0,
-            "est_ip_usd_full_month": 0.0,
-            "est_total_gross_usd": 0.0,
+            "mem_used_mb": None,
+            "mem_total_mb": None,
+            "swap_used_mb": None,
+            "swap_total_mb": None,
+            "warned": None,
+            "tripped": None,
+            "restore_pending": None,
+            "overage_gib": None,
+            "overage_usd": None,
+            "est_ip_usd_so_far": None,
+            "est_ip_usd_full_month": None,
+            "est_unused_ip_usd_so_far": None,
+            "est_unused_ip_usd_full_month": None,
+            "est_total_gross_usd": None,
             "credit_note": settings["credit_note"],
+            "status": "unknown",
             "health_ok": False,
             "alerts": ["尚未运行 deploy.sh 完成初始化配置"],
             "errors": [],
@@ -322,67 +634,48 @@ def main() -> int:
 
     errors: list[str] = []
     inst_data = disk_data = None
-    addrs_data: list = []
-    snaps_data: list = []
+    addrs_data: Optional[list] = None
+    snaps_data: Optional[list] = None
     ssh_data: dict | None = None
-    addr_snap_failed = False
 
-    # Pre-warm gcloud auth/token serially before launching concurrent gcloud + IAP SSH
+    # Pre-warm gcloud auth/token serially before launching concurrent gcloud + IAP SSH.
     try:
         inst_data = fetch_instance(project_id, zone, instance_name)
     except Exception as exc:
         errors.append(f"instance: {exc}")
 
-    disk_name = instance_name
-    if inst_data:
-        disks = inst_data.get("disks", [])
-        if disks and isinstance(disks[0], dict):
-            src = disks[0].get("source", "")
-            if src:
-                disk_name = src.rsplit("/", 1)[-1]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    future_names = {
+        pool.submit(fetch_addresses, project_id): "addr",
+        pool.submit(fetch_snapshots, project_id): "snap",
+    }
+    if inst_data is not None:
+        future_names[pool.submit(fetch_disks, project_id, zone, inst_data)] = "disk"
+        if inst_data.get("status") not in ("TERMINATED", "STOPPED", "STOPPING", "SUSPENDED"):
+            future_names[pool.submit(fetch_vps_ssh, default_warn_bytes, default_limit_bytes)] = "ssh"
+    results, failures = collect_futures(pool, future_names, timeout=55)
+    disk_data = results.get("disk")
+    addrs_data = results.get("addr")
+    snaps_data = results.get("snap")
+    ssh_data = results.get("ssh")
+    for name, exc in failures.items():
+        errors.append(f"{name}: {exc}")
+    addr_ok = addrs_data is not None
+    snap_ok = snaps_data is not None
+    if ssh_data is not None and not ssh_data.get("state_ok", False):
+        errors.append(f"ssh: {ssh_data.get('state_error', 'invalid state')}")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        f_disk = pool.submit(fetch_disk, project_id, zone, disk_name)
-        f_addr_snap = pool.submit(fetch_addresses_and_snapshots, project_id)
-        f_ssh = pool.submit(fetch_vps_ssh, default_warn_bytes, default_limit_bytes)
-
-        for name, fut, wait_sec in [
-            ("disk", f_disk, 25),
-            ("addr_snap", f_addr_snap, 32),
-            ("ssh", f_ssh, 55),
-        ]:
-            try:
-                res = fut.result(timeout=wait_sec)
-                if name == "disk":
-                    disk_data = res
-                elif name == "addr_snap":
-                    addrs_data, snaps_data = res
-                elif name == "ssh":
-                    ssh_data = res
-            except Exception as exc:
-                errors.append(f"{name}: {exc}")
-                if name == "addr_snap":
-                    addr_snap_failed = True
-
-    prev_cache: dict = {}
-    if CACHE_FILE.exists():
-        try:
-            prev_cache = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            prev_cache = {}
-
-    vm_status = (inst_data or {}).get("status", prev_cache.get("vm_status", "UNKNOWN"))
-    machine_type = (inst_data or {}).get("machineType", "").split("/")[-1] or prev_cache.get("machine_type", "unknown")
+    vm_status = (inst_data or {}).get("status", "UNKNOWN")
+    machine_type = ((inst_data or {}).get("machineType", "").split("/")[-1]) or "unknown"
     scheduling = (inst_data or {}).get("scheduling", {})
     preemptible = bool(scheduling.get("preemptible", False))
-    provisioning_model = scheduling.get("provisioningModel", "UNKNOWN") if inst_data else prev_cache.get("provisioning_model", "UNKNOWN")
+    provisioning_model = scheduling.get("provisioningModel", "UNKNOWN") if inst_data else "UNKNOWN"
     region = zone.rsplit("-", 1)[0] if "-" in zone else zone
     free_region_ok = region in FREE_REGIONS
 
-    nat_ip = prev_cache.get("external_ip", "")
-    network_tier = prev_cache.get("network_tier", "UNKNOWN")
+    nat_ip = ""
+    network_tier = "UNKNOWN"
     if inst_data is not None:
-        nat_ip = ""
         network_tier = "NONE"
         nics = inst_data.get("networkInterfaces", [])
         if nics:
@@ -391,30 +684,51 @@ def main() -> int:
                 nat_ip = acs[0].get("natIP", "")
                 network_tier = acs[0].get("networkTier", "UNKNOWN")
 
-    disk_type = (disk_data or {}).get("type", "").split("/")[-1] or prev_cache.get("disk_type", "unknown")
-    disk_size_gb = int((disk_data or {}).get("sizeGb", prev_cache.get("disk_size_gb", 0)) or 0)
+    disks_ok = disk_data is not None
+    disk_type = "unknown"
+    disk_size_gb: Optional[int] = None
+    if disks_ok:
+        try:
+            disk_type, disk_size_gb = summarize_disks(disk_data)
+        except ValueError as exc:
+            errors.append(f"disk: {exc}")
+            disks_ok = False
+            disk_type = "unknown"
+            disk_size_gb = None
+    disk_types = [item for item in disk_type.split(",") if item]
+    disk_free_ok = (
+        disks_ok and bool(disk_types) and all(item == "pd-standard" for item in disk_types)
+        and disk_size_gb is not None and disk_size_gb <= 30
+    )
 
-    static_ips = [a for a in addrs_data if a.get("status") == "IN_USE"]
-    unused_static_ips = [a for a in addrs_data if a.get("status") != "IN_USE"]
+    external_addresses = (
+        [a for a in addrs_data if isinstance(a, dict) and a.get("addressType") == "EXTERNAL"]
+        if addr_ok else []
+    )
+    static_ips = [a for a in external_addresses if a.get("status") == "IN_USE"]
+    unused_static_ips = [a for a in external_addresses if a.get("status") != "IN_USE"]
     static_ip_addr = static_ips[0].get("address", "") if static_ips else ""
-    static_ip_count = len(static_ips)
-    unused_static_ip_count = len(unused_static_ips)
-    snapshot_count = len(snaps_data)
+    static_ip_count = len(static_ips) if addr_ok else 0
+    unused_static_ip_count = len(unused_static_ips) if addr_ok else 0
+    snapshot_count = len(snaps_data) if snap_ok else 0
 
     current_month_utc = now_utc.strftime("%Y-%m")
     ssh_ok = ssh_data is not None
+    state_ok = bool(ssh_data is not None and ssh_data.get("state_ok"))
+    clock_warning = None
+    if state_ok:
+        month_utc, used_bytes, warned, tripped, clock_warning = normalize_usage_month(
+            ssh_data["month_utc"], ssh_data["used_bytes"], ssh_data["warned"],
+            ssh_data["tripped"], current_month_utc,
+        )
+        restore_pending = ssh_data.get("restore_pending")
+    else:
+        month_utc = current_month_utc
+        used_bytes = None
+        warned = None
+        tripped = None
+        restore_pending = None
     if ssh_data is not None:
-        raw_month = ssh_data["month_utc"] or current_month_utc
-        if raw_month != current_month_utc:
-            month_utc = current_month_utc
-            used_bytes = 0
-            warned = 0
-            tripped = 0
-        else:
-            month_utc = raw_month
-            used_bytes = ssh_data["used_bytes"]
-            warned = ssh_data["warned"]
-            tripped = ssh_data["tripped"]
         warn_bytes = ssh_data["warn_bytes"]
         limit_bytes = ssh_data["limit_bytes"]
         mem_used_mb = ssh_data["mem_used_mb"]
@@ -424,81 +738,127 @@ def main() -> int:
         xui_active = ssh_data["xui_active"]
         guard_active = ssh_data["guard_active"]
     else:
-        same_month = prev_cache.get("month_utc") == current_month_utc
-        month_utc = current_month_utc
-        used_bytes = int(prev_cache.get("used_bytes", 0)) if same_month else 0
-        warn_bytes = int(prev_cache.get("warn_bytes", default_warn_bytes))
-        limit_bytes = int(prev_cache.get("limit_bytes", default_limit_bytes))
-        warned = int(prev_cache.get("warned", 0)) if same_month else 0
-        tripped = int(prev_cache.get("tripped", 0)) if same_month else 0
-        mem_used_mb = 0
-        mem_total_mb = int(prev_cache.get("mem_total_mb", 0))
-        swap_used_mb = 0
-        swap_total_mb = int(prev_cache.get("swap_total_mb", 0))
-        xui_active = False
-        guard_active = False
+        warn_bytes = default_warn_bytes
+        limit_bytes = default_limit_bytes
+        mem_used_mb = mem_total_mb = swap_used_mb = swap_total_mb = None
+        xui_active = None
+        guard_active = None
 
     gib = float(1024 ** 3)
-    used_gib = round(used_bytes / gib, 4)
+    used_gib = round(used_bytes / gib, 4) if used_bytes is not None else None
     warn_gib = round(warn_bytes / gib, 2)
     limit_gib = round(limit_bytes / gib, 2)
-    free_pool_gib = 200.0
-    overage_gib = max(0.0, used_gib - free_pool_gib)
-    overage_rate = 0.085
-    overage_usd = round(overage_gib * overage_rate, 4)
+    free_pool_gib: Optional[float]
+    if network_tier == "STANDARD":
+        free_pool_gib = 200.0
+    elif network_tier == "PREMIUM":
+        free_pool_gib = 0.0
+    else:
+        free_pool_gib = None
+    overage_gib = None
+    overage_usd = None
+    if used_gib is not None and network_tier in ("STANDARD", "PREMIUM"):
+        overage_gib = used_gib if network_tier == "PREMIUM" else max(0.0, used_gib - 200.0)
+        overage_rate = 0.23 if network_tier == "PREMIUM" else 0.085
+        overage_usd = round(overage_gib * overage_rate, 4)
 
-    has_external_ip = bool(nat_ip) or static_ip_count > 0
+    has_external_ip = bool(nat_ip) or (addr_ok and static_ip_count > 0)
     effective_start = month_start
     ct_raw = (inst_data or {}).get("creationTimestamp")
     if ct_raw:
-        try:
-            ct_dt = datetime.fromisoformat(ct_raw).astimezone(timezone.utc)
+        ct_dt = parse_rfc3339(ct_raw, errors)
+        if ct_dt:
+            ct_dt = ct_dt.astimezone(timezone.utc)
             if ct_dt > effective_start:
                 effective_start = ct_dt
-        except Exception:
-            pass
     hours_ip_elapsed = max(0.0, (now_utc - effective_start).total_seconds() / 3600.0)
-    est_ip_usd_so_far = round((hours_ip_elapsed * 0.005) if has_external_ip else 0.0, 2)
-    est_ip_usd_full_month = round((hours_in_month * 0.005) if (vm_status == "RUNNING" or static_ip_count > 0) else 0.0, 2)
-    est_unused_ip_usd_full_month = round(unused_static_ip_count * hours_in_month * 0.01, 2)
-    est_total_gross_usd = round(est_ip_usd_full_month + est_unused_ip_usd_full_month + overage_usd, 2)
+    if inst_data is None:
+        est_ip_usd_so_far = None
+        est_ip_usd_full_month = None
+    else:
+        est_ip_usd_so_far = round((hours_ip_elapsed * 0.005) if has_external_ip else 0.0, 2)
+        est_ip_usd_full_month = round((hours_in_month * 0.005) if has_external_ip else 0.0, 2)
+    if addr_ok:
+        est_unused_ip_usd_so_far = round(unused_static_ip_count * hours_ip_elapsed * 0.01, 2)
+        est_unused_ip_usd_full_month = round(unused_static_ip_count * hours_in_month * 0.01, 2)
+    else:
+        est_unused_ip_usd_so_far = None
+        est_unused_ip_usd_full_month = None
+    overage_display = round(overage_usd, 2) if overage_usd is not None else None
+    if (
+        est_ip_usd_so_far is not None and est_unused_ip_usd_so_far is not None
+        and overage_display is not None
+    ):
+        est_total_gross_usd = round(est_ip_usd_so_far + est_unused_ip_usd_so_far + overage_display, 2)
+    else:
+        est_total_gross_usd = None
 
     alerts: list[str] = []
     if inst_data is None:
         alerts.append("无法查询虚拟机实例状态，红线体检不完整（请检查 errors）")
-    if disk_data is None:
-        alerts.append("无法查询磁盘信息，红线体检不完整")
-    if addr_snap_failed:
-        alerts.append("无法查询静态 IP 或快照列表，红线体检不完整")
+    if not disks_ok:
+        alerts.append("无法查询全部磁盘信息，红线体检不完整")
+    if not addr_ok:
+        alerts.append("无法查询静态 IP 列表，静态 IP 与闲置计费未知")
+    if not snap_ok:
+        alerts.append("无法查询快照列表，快照红线未知")
     if vm_status != "RUNNING":
         alerts.append(f"虚拟机未运行（当前：{vm_status}）")
-    if not free_region_ok:
-        alerts.append(f"当前区域 {region} 不在 Always Free 美国免费区，会产生算力费用")
-    if machine_type != "e2-micro":
-        alerts.append(f"机型不是 e2-micro（当前：{machine_type}），将产生算力费用")
-    if provisioning_model != "STANDARD" or preemptible:
-        alerts.append(f"调度模式不是非抢占标准型（当前：{provisioning_model}）")
-    if vm_status == "RUNNING" and network_tier != "STANDARD":
+    if inst_data is not None:
+        if not free_region_ok:
+            alerts.append(f"当前区域 {region} 不在 Always Free 美国免费区，会产生算力费用")
+        if machine_type != "e2-micro":
+            alerts.append(f"机型不是 e2-micro（当前：{machine_type}），将产生算力费用")
+        if provisioning_model != "STANDARD" or preemptible:
+            alerts.append(f"调度模式不是非抢占标准型（当前：{provisioning_model}）")
+    if network_tier == "PREMIUM":
+        alerts.append("PREMIUM 层从第 1 字节计费：按公开高价 $0.23/GiB 估算，无 200 GiB 免费池")
+    elif inst_data is not None and vm_status == "RUNNING" and network_tier != "STANDARD":
         alerts.append(f"网络层级不是 STANDARD（当前：{network_tier}），小心高价流量费")
-    elif vm_status != "RUNNING" and network_tier not in ("STANDARD", "NONE"):
+    elif inst_data is not None and vm_status != "RUNNING" and network_tier not in ("STANDARD", "NONE"):
         alerts.append(f"网络层级不是 STANDARD（当前：{network_tier}），小心高价流量费")
-    if disk_type != "pd-standard" or disk_size_gb > 30:
-        alerts.append(f"硬盘超标（当前：{disk_size_gb}GB {disk_type}），可能收费")
-    if unused_static_ip_count > 0:
+    if disks_ok and not disk_free_ok:
+        alerts.append(f"硬盘类型或总容量超标（当前：{disk_size_gb or 0}GB {disk_type}），可能收费")
+    if addr_ok and unused_static_ip_count > 0:
         alerts.append(f"存在 {unused_static_ip_count} 个闲置静态 IP（$0.01/小时双倍计费）")
-    if snapshot_count > 0:
+    if snap_ok and snapshot_count > 0:
         alerts.append(f"存在 {snapshot_count} 个硬盘快照（额外存储收费）")
-    if tripped == 1:
-        alerts.append(f"已达 {limit_gib:.0f} GiB 断网线，已自动停用代理（下月 UTC 1 号自动恢复）")
-    elif warned == 1 or (warn_gib > 0 and used_gib >= warn_gib):
-        rem = max(0.0, limit_gib - used_gib)
+    if tripped == 1 and xui_active is True:
+        alerts.append("已达熔断线但 X-UI 仍在运行，请确认是否已人工解锁或立即排查")
+    elif tripped == 1 and xui_active is False:
+        alerts.append(f"已达 {limit_gib:.0f} GiB 断网线，已确认代理停用（下月 UTC 1 号自动恢复）")
+    elif tripped == 1:
+        alerts.append(f"已达 {limit_gib:.0f} GiB 断网线，但无法确认 X-UI 是否已停止")
+    elif warned == 1 or (used_gib is not None and warn_gib > 0 and used_gib >= warn_gib):
+        rem = max(0.0, limit_gib - (used_gib or 0.0))
         alerts.append(f"已达 {warn_gib:.0f} GiB 预警线，剩余可用约 {rem:.2f} GiB（达 {limit_gib:.0f} GiB 将自动断代理）")
-    if vm_status == "RUNNING" and not ssh_ok:
-        alerts.append("IAP SSH 暂时未连上，当前展示为最近缓存流量")
-    if vm_status == "RUNNING" and ssh_ok and ((tripped == 0 and not xui_active) or not guard_active):
-        alerts.append("服务器内 3X-UI 或熔断守护服务未处于 active")
+    if restore_pending == 1:
+        alerts.append("跨月自动恢复待重试，请检查 gcp-egress-guard 恢复状态")
+    if clock_warning:
+        alerts.append(clock_warning)
+    if vm_status == "RUNNING" and ssh_data is None:
+        alerts.append("IAP SSH 或流量状态采集失败；真实用量未知，不以缓存或 0 GiB 代替")
+    elif vm_status == "RUNNING" and not state_ok:
+        alerts.append("IAP SSH 已连通，但状态文件缺失、权限不足或损坏；真实用量未知")
+    if vm_status == "RUNNING" and state_ok:
+        if tripped == 0 and xui_active is False:
+            alerts.append("服务器内 3X-UI 服务未处于 active")
+        elif tripped == 0 and xui_active is None:
+            alerts.append("无法确认 3X-UI 服务状态")
+        if guard_active is False:
+            alerts.append("服务器内熔断守护服务未处于 active")
+        elif guard_active is None:
+            alerts.append("无法确认熔断守护服务状态")
 
-    health_ok = len(alerts) == 0
+    health_ok = len(alerts) == 0 and len(errors) == 0
+    if tripped == 1 or vm_status in ("TERMINATED", "STOPPED") or (
+        vm_status != "RUNNING" and inst_data is not None
+    ):
+        status = "critical"
+    elif used_gib is None or inst_data is None:
+        status = "unknown"
+    else:
+        status = "warning" if alerts else "ok"
     now_local = datetime.now().astimezone()
 
     payload = {
@@ -521,7 +881,12 @@ def main() -> int:
         "disk_type": disk_type,
         "disk_size_gb": disk_size_gb,
         "snapshot_count": snapshot_count,
+        "addr_snap_ok": addr_ok and snap_ok,
+        "addr_ok": addr_ok,
+        "snap_ok": snap_ok,
+        "disks_ok": disks_ok,
         "ssh_ok": ssh_ok,
+        "state_ok": state_ok,
         "xui_active": xui_active,
         "guard_active": guard_active,
         "month_utc": month_utc,
@@ -539,12 +904,17 @@ def main() -> int:
         "swap_total_mb": swap_total_mb,
         "warned": warned,
         "tripped": tripped,
-        "overage_gib": round(overage_gib, 3),
-        "overage_usd": overage_usd,
+        "restore_pending": restore_pending,
+        "overage_gib": round(overage_gib, 3) if overage_gib is not None else None,
+        "overage_usd": overage_display,
         "est_ip_usd_so_far": est_ip_usd_so_far,
         "est_ip_usd_full_month": est_ip_usd_full_month,
+        "est_unused_ip_usd_so_far": est_unused_ip_usd_so_far,
+        "est_unused_ip_usd_full_month": est_unused_ip_usd_full_month,
         "est_total_gross_usd": est_total_gross_usd,
         "credit_note": settings["credit_note"],
+        "cache_scope": {"project_id": project_id, "zone": zone, "instance_name": instance_name},
+        "status": status,
         "health_ok": health_ok,
         "alerts": alerts,
         "errors": errors,
