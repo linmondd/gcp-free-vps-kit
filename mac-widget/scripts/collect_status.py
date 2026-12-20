@@ -22,6 +22,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
+try:
+    from zoneinfo import ZoneInfo
+
+    # Google Cloud billing periods follow US Pacific Time, not UTC.
+    BILLING_TZ = ZoneInfo("America/Los_Angeles")
+except Exception:  # pragma: no cover - minimal environments without tzdata
+    BILLING_TZ = timezone(timedelta(hours=-8))
+
 FREE_REGIONS = {"us-west1", "us-central1", "us-east1"}
 
 REPO_ROOT = Path(os.environ.get("GCP_VPS_KIT_ROOT") or Path(__file__).resolve().parents[2]).resolve()
@@ -105,6 +113,19 @@ path_entries.extend([
 ENV["PATH"] = os.pathsep.join(path_entries)
 
 
+def clean_config_value(value: str) -> str:
+    """Match scripts/common.sh: quoted values end at the closing quote and any
+    trailing inline comment is dropped; unquoted values drop "  # comment"
+    while keeping '#' that is not preceded by whitespace."""
+    value = value.strip()
+    if value[:1] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        return value[1:end] if end > 0 else value[1:]
+    value = re.split(r"\s+#", value, maxsplit=1)[0]
+    return value.strip()
+
+
 def parse_kv_file(path: Path) -> dict[str, str]:
     """Read strict KEY=VALUE files without executing shell content."""
     data: dict[str, str] = {}
@@ -116,12 +137,29 @@ def parse_kv_file(path: Path) -> dict[str, str]:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
+        value = clean_config_value(value)
         if key:
             data[key] = value
     return data
+
+
+def configure_proxy(config_path: Path) -> Optional[str]:
+    """Export PROXY_URL (config file > exported env > GCP_VPS_PROXY_URL) into the
+    child-process environment. Without this, the macOS widget / LaunchAgent ran
+    gcloud with no proxy at all while check_status.sh and win-widget had one."""
+    cfg = parse_kv_file(config_path)
+    proxy = (
+        cfg.get("PROXY_URL")
+        or os.environ.get("PROXY_URL", "").strip()
+        or os.environ.get("GCP_VPS_PROXY_URL", "").strip()
+    ).strip()
+    if not proxy:
+        return None
+    if not re.match(r"^(https?|socks5h?)://[^\s\"'\\]+$", proxy):
+        return f"配置错误：PROXY_URL 格式无效（应为 http(s):// 或 socks5(h)://，不含空格或引号）"
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        ENV[key] = proxy
+    return None
 
 
 def load_settings(config_path: Optional[Path] = None) -> dict[str, str]:
@@ -286,7 +324,7 @@ def normalize_usage_month(
         return current_month_utc, 0, 0, 0, None
     if raw_month > current_month_utc:
         warning = (
-            f"VPS 状态月份 {raw_month} 晚于本机 UTC 月份 {current_month_utc}，"
+            f"VPS 状态月份 {raw_month} 晚于本机计费月（太平洋时间 {current_month_utc}），"
             "保留 VPS 原始用量，请检查本机时钟偏差"
         )
         return raw_month, used_bytes, warned, tripped, warning
@@ -410,6 +448,10 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
             state_output.append(line)
             if "=" in line:
                 key, value = line.split("=", 1)
+                # Guard now writes MONTH_PT (GCP billing month = US Pacific);
+                # legacy MONTH_UTC states are still accepted.
+                if key == "MONTH_PT":
+                    key = "MONTH_UTC"
                 if key in ("MONTH_UTC", "USED_BYTES", "WARNED", "TRIPPED", "RESTORE_PENDING"):
                     state_values[key] = value.strip()
         elif section == "CONF" and line.startswith(("WARN_BYTES=", "LIMIT_BYTES=")):
@@ -544,12 +586,23 @@ def main() -> int:
     parser.add_argument("--local-dir", help="Override per-profile local directory")
     args = parser.parse_args()
     configure_paths(args.config, args.local_dir)
+    proxy_error = configure_proxy(CONFIG_FILE)
+    if proxy_error:
+        print(proxy_error, file=sys.stderr)
+        return 2
     settings = load_settings(CONFIG_FILE)
     now_utc = datetime.now(timezone.utc)
-    month_start = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    # Google Cloud billing months roll over at midnight US Pacific Time, so the
+    # countdown, the IP-cost window and the guard-month comparison all use PT.
+    now_billing = now_utc.astimezone(BILLING_TZ)
+    month_start = now_billing.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     next_month_start = (month_start + timedelta(days=32)).replace(day=1)
-    hours_in_month = (next_month_start - month_start).total_seconds() / 3600.0
-    days_until_utc_reset = max(0.0, (next_month_start - now_utc).total_seconds() / 86400.0)
+    hours_in_month = (
+        next_month_start.astimezone(timezone.utc) - month_start.astimezone(timezone.utc)
+    ).total_seconds() / 3600.0
+    days_until_utc_reset = max(
+        0.0, (next_month_start.astimezone(timezone.utc) - now_utc).total_seconds() / 86400.0
+    )
 
     try:
         warn_gib_default = float(settings["warn_gib_cfg"] or 190)
@@ -599,7 +652,7 @@ def main() -> int:
             "state_ok": False,
             "xui_active": None,
             "guard_active": None,
-            "month_utc": now_utc.strftime("%Y-%m"),
+            "month_utc": now_billing.strftime("%Y-%m"),
             "used_bytes": None,
             "used_gib": None,
             "warn_bytes": default_warn_bytes,
@@ -712,18 +765,18 @@ def main() -> int:
     unused_static_ip_count = len(unused_static_ips) if addr_ok else 0
     snapshot_count = len(snaps_data) if snap_ok else 0
 
-    current_month_utc = now_utc.strftime("%Y-%m")
+    current_billing_month = now_billing.strftime("%Y-%m")
     ssh_ok = ssh_data is not None
     state_ok = bool(ssh_data is not None and ssh_data.get("state_ok"))
     clock_warning = None
     if state_ok:
         month_utc, used_bytes, warned, tripped, clock_warning = normalize_usage_month(
             ssh_data["month_utc"], ssh_data["used_bytes"], ssh_data["warned"],
-            ssh_data["tripped"], current_month_utc,
+            ssh_data["tripped"], current_billing_month,
         )
         restore_pending = ssh_data.get("restore_pending")
     else:
-        month_utc = current_month_utc
+        month_utc = current_billing_month
         used_bytes = None
         warned = None
         tripped = None
@@ -826,7 +879,7 @@ def main() -> int:
     if tripped == 1 and xui_active is True:
         alerts.append("已达熔断线但 X-UI 仍在运行，请确认是否已人工解锁或立即排查")
     elif tripped == 1 and xui_active is False:
-        alerts.append(f"已达 {limit_gib:.0f} GiB 断网线，已确认代理停用（下月 UTC 1 号自动恢复）")
+        alerts.append(f"已达 {limit_gib:.0f} GiB 断网线，已确认代理停用（下个计费月·太平洋时间 1 号自动恢复）")
     elif tripped == 1:
         alerts.append(f"已达 {limit_gib:.0f} GiB 断网线，但无法确认 X-UI 是否已停止")
     elif warned == 1 or (used_gib is not None and warn_gib > 0 and used_gib >= warn_gib):

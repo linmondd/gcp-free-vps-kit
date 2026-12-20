@@ -55,6 +55,42 @@ PY
   fi
 }
 
+# Parse a config value the way users actually write it:
+#   KEY="https://host:7890"   # inline comment   -> https://host:7890
+#   KEY='https://host:7890'                      -> https://host:7890
+#   KEY=https://host:7890 # comment              -> https://host:7890
+#   KEY=abc#def                                  -> abc#def (no space before #)
+# Quoted values end at the closing quote; anything after it is ignored.
+parse_config_value() {
+  local value="$1"
+  case "$value" in
+    \"*)
+      value="${value#\"}"
+      case "$value" in *\"*) value="${value%%\"*}" ;; esac
+      ;;
+    \'*)
+      value="${value#\'}"
+      case "$value" in *\'*) value="${value%%\'*}" ;; esac
+      ;;
+    *)
+      value="${value%%[[:space:]]#*}"
+      value="$(trim_config_value "$value")"
+      ;;
+  esac
+  printf '%s' "$value"
+}
+
+# Redact userinfo (user:password@) before logging a proxy URL.
+redact_proxy_url() {
+  printf '%s' "$1" | sed -E 's#(://)[^/@[:space:]]+@#\1***@#'
+}
+
+# Only http(s)/socks URLs without whitespace are accepted; anything else is
+# almost certainly a copy-paste accident and must fail loudly, not silently.
+proxy_url_is_valid() {
+  [[ "${1:-}" =~ ^(https?|socks5h?)://[^[:space:]\"\'\\]+$ ]]
+}
+
 # Strict whitelist parser: no sourcing, no eval, config values cannot execute.
 load_config_keys() {
   local file="$1"
@@ -67,12 +103,7 @@ load_config_keys() {
     value="$(trim_config_value "${value:-}")"
     [ -z "$key" ] && continue
     case "$key" in \#*) continue ;; esac
-    if [ "${#value}" -ge 2 ]; then
-      case "$value" in
-        \"*\") value="${value:1:${#value}-2}" ;;
-        \'*\') value="${value:1:${#value}-2}" ;;
-      esac
-    fi
+    value="$(parse_config_value "$value")"
     [ -z "$value" ] && continue
     case "$allowed" in
       *" $key "*) printf -v "$key" '%s' "$value" ;;
@@ -83,20 +114,31 @@ load_config_keys() {
 # Export proxy env vars for gcloud/gsutil when the config file defines
 # PROXY_URL. Needed on networks where Google endpoints (accounts.google.com,
 # compute.googleapis.com, packages.cloud.google.com, ...) are unreachable.
+# Precedence: config file > exported PROXY_URL > GCP_VPS_PROXY_URL.
 apply_gcloud_proxy() {
   local file="${1:-}"
   local proxy_url=""
+  local env_proxy="${PROXY_URL:-}"
   if [ -n "$file" ] && [ -f "$file" ]; then
+    local file_proxy=""
     PROXY_URL=""
     load_config_keys "$file" PROXY_URL
-    proxy_url="${PROXY_URL:-}"
+    file_proxy="${PROXY_URL:-}"
     unset PROXY_URL
+    proxy_url="$file_proxy"
+  fi
+  if [ -z "$proxy_url" ]; then
+    proxy_url="$env_proxy"
   fi
   if [ -z "$proxy_url" ] && [ -n "${GCP_VPS_PROXY_URL:-}" ]; then
     proxy_url="${GCP_VPS_PROXY_URL}"
   fi
   [ -n "$proxy_url" ] || return 0
+  if ! proxy_url_is_valid "$proxy_url"; then
+    echo "ERROR: invalid PROXY_URL (expected http(s):// or socks5(h):// URL without spaces or quotes)." >&2
+    return 1
+  fi
   export HTTPS_PROXY="$proxy_url" HTTP_PROXY="$proxy_url"
   export https_proxy="$proxy_url" http_proxy="$proxy_url"
-  echo "INFO: PROXY_URL enabled; Google API traffic goes via ${proxy_url}"
+  echo "INFO: PROXY_URL enabled; Google API traffic goes via $(redact_proxy_url "$proxy_url")"
 }

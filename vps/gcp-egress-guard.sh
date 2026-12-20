@@ -12,6 +12,9 @@ STATE_FILE="/var/lib/gcp-egress-guard/state"
 SENTINEL_FILE="/var/lib/gcp-egress-guard/initialized"
 LOCK_FILE="/run/gcp-egress-guard.lock"
 UNLOCK_FLAG="/etc/gcp-egress-guard.unlock"
+# Google Cloud billing months roll over at midnight US Pacific Time, NOT UTC.
+# A POSIX TZ string encodes the DST rules, so this works without tzdata.
+BILLING_TZ="PST8PDT,M3.2.0,M11.1.0"
 
 # Strictly parse whitelist config keys without sourcing arbitrary shell code.
 # Reject symlinks and files writable by group/other: this file is read by root.
@@ -44,6 +47,7 @@ if [ -e "$CONF_FILE" ] || [ -L "$CONF_FILE" ]; then
       SENTINEL_FILE) SENTINEL_FILE="$cv" ;;
       LOCK_FILE)     LOCK_FILE="$cv" ;;
       UNLOCK_FLAG)   UNLOCK_FLAG="$cv" ;;
+      BILLING_TZ)    BILLING_TZ="$cv" ;;
     esac
   done < "$CONF_FILE"
 fi
@@ -84,7 +88,7 @@ if ! flock -w 10 9; then
   exit 1
 fi
 
-NOW_MONTH="$(date -u +%Y-%m)"
+NOW_MONTH="$(TZ="$BILLING_TZ" date +%Y-%m)"
 NOW_BOOT="$(cat /proc/sys/kernel/random/boot_id)"
 
 is_excluded_iface() {
@@ -118,6 +122,7 @@ detect_iface() {
 read_state() {
   S_MONTH="" S_BOOT="" S_LAST_RAW="" S_USED="" S_WARNED="0" S_TRIPPED=""
   S_IFACE="" S_RESTORE_PENDING="0"
+  LEGACY_MONTH=0
   if [ ! -f "$STATE_FILE" ]; then
     if [ -f "$SENTINEL_FILE" ]; then
       return 2
@@ -126,7 +131,8 @@ read_state() {
   fi
   while IFS='=' read -r k v || [ -n "${k:-}" ]; do
     case "$k" in
-      MONTH_UTC)       S_MONTH="$v" ;;
+      MONTH_UTC)       S_MONTH="$v"; LEGACY_MONTH=1 ;;
+      MONTH_PT)        S_MONTH="$v"; LEGACY_MONTH=0 ;;
       BOOT_ID)         S_BOOT="$v" ;;
       LAST_RAW)        S_LAST_RAW="$v" ;;
       USED_BYTES)      S_USED="$v" ;;
@@ -145,6 +151,14 @@ read_state() {
   [[ "$S_RESTORE_PENDING" =~ ^[01]$ ]] || return 2
   [[ -z "$S_IFACE" || "$S_IFACE" =~ ^[A-Za-z0-9_.-]+$ ]] || return 2
   [ -n "$S_BOOT" ] || return 2
+  # Legacy states counted UTC months. During the overlap window (PT still on
+  # the old month while UTC has already rolled over) the stored UTC month looks
+  # like "the future" under Pacific billing time. Clamp it to the current
+  # billing month instead: that keeps USED/TRIPPED intact and lets the normal
+  # PT rollover restore on time, rather than staying tripped an extra month.
+  if [ "$LEGACY_MONTH" = "1" ] && [[ "$S_MONTH" > "$NOW_MONTH" ]]; then
+    S_MONTH="$NOW_MONTH"
+  fi
   return 0
 }
 
@@ -156,7 +170,7 @@ write_state_atomic() {
   tmp="$(mktemp "${STATE_FILE}.tmp.XXXXXX")"
   chmod 600 "$tmp"
   {
-    printf 'MONTH_UTC=%s\n' "$m"
+    printf 'MONTH_PT=%s\n' "$m"
     printf 'BOOT_ID=%s\n' "$b"
     printf 'LAST_RAW=%s\n' "$lr"
     printf 'USED_BYTES=%s\n' "$u"
@@ -399,7 +413,7 @@ if [ "$NEED_RESTORE" -eq 1 ] && [ "$DRY_RUN" != "1" ]; then
   if [ "$RESTORE_OK" -eq 1 ] && [ "$S_TRIPPED" = "0" ] && [ "$S_RESTORE_PENDING" = "1" ]; then
     write_state_atomic "$S_MONTH" "$S_BOOT" "$S_LAST_RAW" "$S_USED" "$S_WARNED" "$S_TRIPPED" "$S_IFACE" "0"
     systemctl reset-failed gcp-egress-guard-boot.service >/dev/null 2>&1 || true
-    logger -t gcp-egress-guard "New UTC month $S_MONTH: auto-restored x-ui proxy service"
+    logger -t gcp-egress-guard "New billing month $S_MONTH (US Pacific): auto-restored x-ui proxy service"
     exit 0
   fi
   if [ "$RESTORE_OK" -eq 1 ] && [ "$S_TRIPPED" = "0" ] && [ "$S_RESTORE_PENDING" = "0" ]; then

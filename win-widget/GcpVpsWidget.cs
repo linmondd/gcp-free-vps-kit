@@ -359,7 +359,7 @@ namespace GcpVpsWidget
             if (Truthy(data.warned) && !_wasWarned && !Truthy(data.tripped))
                 Balloon("流量预警", "已用 " + F1(data.used_gib) + " GiB，接近 " + F0(data.warn_gib) + " GiB 预警线。");
             if (Truthy(data.tripped) && !_wasTripped)
-                Balloon("流量熔断", "已用 " + F1(data.used_gib) + " GiB 超过 " + F0(data.limit_gib) + " GiB，代理已自动停止，下月 UTC 1 号自动恢复。");
+                Balloon("流量熔断", "已用 " + F1(data.used_gib) + " GiB 超过 " + F0(data.limit_gib) + " GiB，代理已自动停止，下个计费月（太平洋时间 1 号）自动恢复。");
             _wasWarned = Truthy(data.warned);
             _wasTripped = Truthy(data.tripped);
             WriteStateFile(data, null);

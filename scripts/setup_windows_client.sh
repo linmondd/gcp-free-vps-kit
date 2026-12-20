@@ -17,6 +17,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 V2RAYN_DIR=""
 URI=""
+SOCKS_PORT="10808"
 SHOW_HELP=0
 
 usage() {
@@ -30,6 +31,7 @@ Required:
 Options:
   --uri <vless://...>   Node link; default: read from ./local/credentials.txt
   --local-dir <dir>     State dir holding credentials.txt (default: ./local)
+  --socks-port <port>   v2rayN local socks port (default: 10808)
   -h, --help            Show this help
 
 Examples:
@@ -44,10 +46,16 @@ while [ "$#" -gt 0 ]; do
     --v2rayn-dir) require_option_value "$@"; V2RAYN_DIR="$2"; shift 2 ;;
     --uri)        require_option_value "$@"; URI="$2"; shift 2 ;;
     --local-dir)  require_option_value "$@"; LOCAL_DIR="$2"; shift 2 ;;
+    --socks-port) require_option_value "$@"; SOCKS_PORT="$2"; shift 2 ;;
     -h|--help)    SHOW_HELP=1; shift ;;
     *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
   esac
 done
+
+[[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] && [ "$SOCKS_PORT" -ge 1 ] && [ "$SOCKS_PORT" -le 65535 ] || {
+  echo "ERROR: invalid --socks-port '$SOCKS_PORT'" >&2
+  exit 1
+}
 
 [ "$SHOW_HELP" -eq 1 ] && { usage; exit 0; }
 
@@ -62,10 +70,36 @@ if [ -z "$URI" ]; then
     exit 1
   }
   URI="$(grep -oE 'vless://[^[:space:]"'\''>]+' "$CRED_FILE" | head -n 1 || true)"
-  [ -n "$URI" ] || URI="$(grep -E '^SHADOWROCKET_URI=' "$CRED_FILE" | head -n 1 | cut -d= -f2- | tr -d '"'\''')"
+  if [ -z "$URI" ]; then
+    URI="$( { grep -E '^SHADOWROCKET_URI=' "$CRED_FILE" | head -n 1 | cut -d= -f2- | tr -d '"'\'''; } || true )"
+  fi
   [ -n "$URI" ] || { echo "ERROR: no vless:// link inside $CRED_FILE" >&2; exit 1; }
   echo "INFO: node link read from ${CRED_FILE}"
 fi
+
+# Validate the URI BEFORE killing v2rayN or touching any of its files, so a
+# bad link can never leave the user with a stopped client and a dead proxy.
+python3 - "$URI" <<'PY'
+import sys
+from urllib.parse import parse_qs, urlparse
+
+parsed = urlparse(sys.argv[1])
+qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+if parsed.scheme != "vless":
+    sys.exit("ERROR: only vless:// links are supported")
+if not parsed.hostname or not parsed.username:
+    sys.exit("ERROR: vless link must include uuid@host")
+try:
+    port = parsed.port
+except ValueError:
+    sys.exit("ERROR: invalid port in vless link")
+if port is not None and not 1 <= port <= 65535:
+    sys.exit("ERROR: invalid port in vless link")
+if qs.get("security", "") != "reality":
+    sys.exit("ERROR: link is not VLESS+Reality (security=%s)" % qs.get("security"))
+if not qs.get("pbk"):
+    sys.exit("ERROR: link is missing the Reality public key (pbk)")
+PY
 
 # ------------------------------------------------- resolve v2rayN install dir
 win_to_mnt() {
@@ -99,12 +133,66 @@ CFG_FILE="${MNT_DIR}/guiConfigs/guiNConfig.json"
 [ -f "$DB_FILE" ] || { echo "ERROR: ${DB_FILE} not found; start v2rayN once and retry." >&2; exit 1; }
 echo "INFO: v2rayN dir = ${MNT_DIR}"
 
+KIT_DB="$DB_FILE" KIT_CFG="$CFG_FILE" python3 <<'PY'
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+db_path = os.environ["KIT_DB"]
+cfg_path = os.environ["KIT_CFG"]
+if os.path.exists(cfg_path):
+    try:
+        with open(cfg_path, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        if cfg is None:
+            cfg = {}
+    except (OSError, json.JSONDecodeError) as exc:
+        sys.exit(f"ERROR: cannot parse {cfg_path}: {exc}")
+    if not isinstance(cfg, dict):
+        sys.exit(f"ERROR: {cfg_path} must contain a JSON object")
+
+conn = None
+try:
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(ProfileItem)")]
+    required = {"IndexId", "ConfigType", "ConfigVersion", "Remarks", "Address",
+                "Port", "Password", "StreamSecurity", "Sni", "PublicKey",
+                "ShortId", "ProtoExtra"}
+    missing = required - set(cols)
+    if missing:
+        sys.exit("ERROR: ProfileItem schema missing columns %s; "
+                 "your v2rayN version is incompatible, please report." % sorted(missing))
+except sqlite3.Error as exc:
+    sys.exit(f"ERROR: cannot inspect {db_path}: {exc}")
+finally:
+    if conn is not None:
+        conn.close()
+PY
+
 # ------------------------------------------------------------ stop v2rayN
 if tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe; then
   echo "INFO: stopping v2rayN..."
   taskkill.exe /F /IM v2rayN.exe >/dev/null 2>&1 || true
-  sleep 2
+  for _ in $(seq 1 10); do
+    tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe || break
+    sleep 1
+  done
+  if tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe; then
+    echo "ERROR: v2rayN.exe is still running; close it manually and rerun." >&2
+    exit 1
+  fi
 fi
+
+# Back up both files before modifying anything, so an interrupted write is
+# always recoverable.
+BACKUP_TAG=".gcp-vps-kit-backup.$(date +%Y%m%d%H%M%S)"
+cp -p "$DB_FILE" "${DB_FILE}${BACKUP_TAG}"
+if [ -f "$CFG_FILE" ]; then
+  cp -p "$CFG_FILE" "${CFG_FILE}${BACKUP_TAG}"
+fi
+echo "INFO: backups saved next to the originals (suffix ${BACKUP_TAG})"
 
 # -------------------------------------------- write node + config (one shot)
 export KIT_URI="$URI" KIT_DB="$DB_FILE" KIT_CFG="$CFG_FILE"
@@ -168,15 +256,6 @@ columns = {
 
 conn = sqlite3.connect(db_path)
 cur = conn.cursor()
-cols = [r[1] for r in cur.execute("PRAGMA table_info(ProfileItem)")]
-required = {"IndexId", "ConfigType", "ConfigVersion", "Remarks", "Address",
-            "Port", "Password", "StreamSecurity", "Sni", "PublicKey",
-            "ShortId", "ProtoExtra"}
-missing = required - set(cols)
-if missing:
-    sys.exit("ERROR: ProfileItem schema missing columns %s; "
-             "your v2rayN version is incompatible, please report." % sorted(missing))
-
 row = cur.execute(
     "SELECT IndexId FROM ProfileItem WHERE Address=? AND Port=? AND Password=?",
     (address, port, password),
@@ -226,24 +305,61 @@ echo "INFO: starting v2rayN..."
 ( cd "$MNT_DIR" && nohup ./v2rayN.exe >/dev/null 2>&1 & ) || true
 
 # ------------------------------------------------------------- verification
-PORT_UP=""
-for _ in $(seq 1 25); do
-  if (echo > /dev/tcp/127.0.0.1/10808) 2>/dev/null; then
-    PORT_UP="1"
-    break
+# 127.0.0.1 inside WSL2 (default NAT mode) is WSL itself, NOT the Windows host
+# running v2rayN. Try loopback first (WSL1 / mirrored networking), then the
+# Windows host addresses visible from WSL2.
+host_candidates() {
+  printf '%s\n' 127.0.0.1
+  if grep -qi 'microsoft-standard' /proc/version 2>/dev/null; then
+    local gw ns
+    gw="$(ip route show default 2>/dev/null | awk 'NR==1 {print $3}' || true)"
+    ns="$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
+    [ -n "${gw:-}" ] && printf '%s\n' "$gw"
+    [ -n "${ns:-}" ] && [ "$ns" != "${gw:-}" ] && printf '%s\n' "$ns"
   fi
+}
+
+HOSTS=()
+while IFS= read -r h; do
+  [ -n "$h" ] && HOSTS+=("$h")
+done < <(host_candidates)
+
+PORT_UP=""
+SELECTED_HOST=""
+for _ in $(seq 1 25); do
+  for h in "${HOSTS[@]}"; do
+    if (echo > "/dev/tcp/${h}/${SOCKS_PORT}") 2>/dev/null; then
+      PORT_UP="1"
+      SELECTED_HOST="$h"
+      break 2
+    fi
+  done
   sleep 1
 done
-[ -n "$PORT_UP" ] || { echo "ERROR: v2rayN did not open 127.0.0.1:10808 in time." >&2; exit 1; }
+if [ -z "$PORT_UP" ]; then
+  echo "ERROR: could not reach v2rayN socks port ${SOCKS_PORT} on: ${HOSTS[*]}" >&2
+  if [ "${#HOSTS[@]}" -gt 1 ]; then
+    echo "      WSL2 (NAT) detected. v2rayN listens on the Windows host, and by default" >&2
+    echo "      only on Windows loopback. Do ONE of the following, then rerun:" >&2
+    echo "        1) v2rayN 设置 → 开启『允许来自局域网的连接 (AllowLANConn)』；或" >&2
+    echo "        2) 使用 WSL 镜像网络：.wslconfig 里 [wsl2] networkingMode=mirrored；或" >&2
+    echo "        3) 改用 WSL1（与 Windows 共享 localhost）。" >&2
+  fi
+  echo "      Also confirm v2rayN actually started and its socks port is ${SOCKS_PORT}." >&2
+  exit 1
+fi
+if [ "$SELECTED_HOST" != "127.0.0.1" ]; then
+  echo "INFO: verifying through Windows host ${SELECTED_HOST}:${SOCKS_PORT} (WSL2 NAT)."
+fi
 
 sleep 3
-CODE="$(curl -s -m 20 -x socks5h://127.0.0.1:10808 -o /dev/null -w '%{http_code}' \
+CODE="$(curl -s -m 20 -x "socks5h://${SELECTED_HOST}:${SOCKS_PORT}" -o /dev/null -w '%{http_code}' \
   https://www.google.com/generate_204 || true)"
 if [ "$CODE" = "204" ]; then
   echo ""
   echo "OK: node imported, system proxy enabled via v2rayN, Google reachable."
 else
-  echo "WARN: local port is up but Google test returned '${CODE}'." >&2
+  echo "WARN: local port is up (${SELECTED_HOST}:${SOCKS_PORT}) but Google test returned '${CODE}'." >&2
   echo "      Check the server side (x-ui running? 443 open?)." >&2
   exit 1
 fi

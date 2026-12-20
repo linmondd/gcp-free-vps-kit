@@ -125,8 +125,14 @@ sudo apt-get update && sudo apt-get install -y jq qrencode openssh-client curl p
 本机有可用代理时，在 `config.env` 中加上一行（所有脚本自动生效）：
 
 ```bash
-PROXY_URL="http://127.0.0.1:7890"   # 改成你本机代理的实际地址
+# 改成你本机代理的实际地址（注释建议单独一行）
+PROXY_URL="http://127.0.0.1:7890"
 ```
+
+> [!WARNING]
+> **WSL2 用户注意**：WSL2 默认 NAT 模式下，Linux 里的 `127.0.0.1` 指向 **WSL 自己**，不是 Windows 主机。代理跑在 Windows 上时，二选一：
+> - 把上面的地址改成 WSL 看到的宿主 IP（`ip route show default` 的网关地址，或 `/etc/resolv.conf` 里的 nameserver），并在代理软件里开启「允许来自局域网的连接」；
+> - 或改用 WSL1（与 Windows 共享 localhost），又或在 `.wslconfig` 里开启 `networkingMode=mirrored`，这时才可以用 `127.0.0.1`。
 
 或临时手动导出（仅当前终端会话）：
 
@@ -134,11 +140,11 @@ PROXY_URL="http://127.0.0.1:7890"   # 改成你本机代理的实际地址
 export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890
 ```
 
-`deploy.sh`、`check_status.sh`、`generate_qr.sh`、`open_panel.sh`、`teardown.sh` 都会自动读取 `PROXY_URL`。
+`deploy.sh`、`check_status.sh`、`generate_qr.sh`、`open_panel.sh`、`teardown.sh` 以及 macOS / Windows 监控组件都会读取 `PROXY_URL`（配置文件优先，其次是已导出的环境变量 `PROXY_URL` / `GCP_VPS_PROXY_URL`），`deploy.sh` 重写 `config.env` 时会保留这一项。
 
 ### 5.2 登录（WSL1 下通常可免复制授权码）
 
-WSL1 与 Windows 共享 localhost，直接运行：
+WSL1 与 Windows 共享 localhost。**注意：`gcloud` 本身不会读 `config.env`**——登录前先在当前终端按 5.1 的 `export HTTPS_PROXY=...` 导出代理，再运行：
 
 ```bash
 gcloud auth login
@@ -151,7 +157,7 @@ gcloud 会打印链接并尝试拉起 Windows 浏览器；你在浏览器里完�
 
 ### 5.3 完全没有代理的冷启动
 
-首次登录 Google 必须有一次能访问 Google 的网络（手机热点、公司网络均可，仅需登录那 2 分钟）。登录完成后服务器管理走 IAP 隧道，不再需要代理；`deploy.sh` 里访问 API 的部分仍需 `PROXY_URL`。
+首次登录 Google 必须有一次能访问 Google 的网络（境外漫游、境外网络或其他已可访问 Google 的线路均可，仅需登录那 2 分钟）。**普通国内手机热点和公司网络同样访问不了 Google**，不要把它们当成绕开封锁的办法。登录完成后服务器 SSH 管理走 IAP 隧道；但 `gcloud` 的 API 调用（含 `start-iap-tunnel` 前的鉴权）仍需 `PROXY_URL`。
 
 ---
 

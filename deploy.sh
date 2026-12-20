@@ -185,6 +185,31 @@ trim_whitespace() {
   printf '%s' "$value"
 }
 
+# Same value semantics as scripts/common.sh: quoted values end at the closing
+# quote (inline comments after it are ignored); unquoted values drop "  # ...".
+parse_env_value() {
+  local value="$1"
+  case "$value" in
+    \"*)
+      value="${value#\"}"
+      case "$value" in *\"*) value="${value%%\"*}" ;; esac
+      ;;
+    \'*)
+      value="${value#\'}"
+      case "$value" in *\'*) value="${value%%\'*}" ;; esac
+      ;;
+    *)
+      value="${value%%[[:space:]]#*}"
+      value="$(trim_whitespace "$value")"
+      ;;
+  esac
+  printf '%s' "$value"
+}
+
+redact_proxy_url() {
+  printf '%s' "$1" | sed -E 's#(://)[^/@[:space:]]+@#\1***@#'
+}
+
 load_env_file() {
   local file="$1"
   local k v
@@ -194,12 +219,7 @@ load_env_file() {
     v="$(trim_whitespace "${v:-}")"
     [ -z "$k" ] && continue
     case "$k" in \#*) continue ;; esac
-    if [ "${#v}" -ge 2 ]; then
-      case "$v" in
-        \"*\") v="${v:1:${#v}-2}" ;;
-        \'*\') v="${v:1:${#v}-2}" ;;
-      esac
-    fi
+    v="$(parse_env_value "$v")"
     # Empty config values must not erase defaults or explicit environment values.
     [ -z "$v" ] && continue
     case "$k" in
@@ -215,9 +235,13 @@ load_env_file "$CONFIG_FILE"
 # PROXY_URL (optional): export proxy env for gcloud on networks where Google
 # endpoints are unreachable. Same semantics as scripts/common.sh helper.
 if [ -n "${PROXY_URL:-}" ]; then
+  if ! [[ "$PROXY_URL" =~ ^(https?|socks5h?)://[^[:space:]\"\'\\]+$ ]]; then
+    echo "ERROR: invalid PROXY_URL (expected http(s):// or socks5(h):// URL without spaces or quotes)." >&2
+    exit 1
+  fi
   export HTTPS_PROXY="$PROXY_URL" HTTP_PROXY="$PROXY_URL"
   export https_proxy="$PROXY_URL" http_proxy="$PROXY_URL"
-  echo "INFO: PROXY_URL enabled; Google API traffic goes via ${PROXY_URL}"
+  echo "INFO: PROXY_URL enabled; Google API traffic goes via $(redact_proxy_url "$PROXY_URL")"
 fi
 
 prompt_default() {
@@ -379,6 +403,7 @@ LIMIT_GIB="${LIMIT_GIB}"
 BUDGET_AMOUNT="${BUDGET_AMOUNT}"
 BUDGET_CURRENCY="${BUDGET_CURRENCY}"
 CREDIT_NOTE="${CREDIT_NOTE}"
+PROXY_URL="${PROXY_URL:-}"
 EOF
 chmod 600 "$CFG_TMP"
 mv -f "$CFG_TMP" "$CONFIG_FILE"
@@ -747,6 +772,7 @@ STATE_FILE="/var/lib/gcp-egress-guard/state"
 SENTINEL_FILE="/var/lib/gcp-egress-guard/initialized"
 LOCK_FILE="/run/gcp-egress-guard.lock"
 UNLOCK_FLAG="/etc/gcp-egress-guard.unlock"
+BILLING_TZ="PST8PDT,M3.2.0,M11.1.0"
 CONF
 chown root:root /etc/gcp-egress-guard.conf
 chmod 644 /etc/gcp-egress-guard.conf

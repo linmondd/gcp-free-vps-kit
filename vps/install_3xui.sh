@@ -50,7 +50,29 @@ TMP_DIR="$(mktemp -d)"
 trap 'rc=$?; if [ "$rc" -ne 0 ] && [ -f /root/.gcp-free-vps-kit-3xui-recovery ]; then echo "NOTICE: install did not finish; root-only recovery credentials remain at /root/.gcp-free-vps-kit-3xui-recovery" >&2; fi; rm -rf "$TMP_DIR"' EXIT
 
 # Fail before stopping x-ui, removing binaries, or rotating credentials.
-NOW_MONTH="$(date -u +%Y-%m)"
+# Guard months follow the GCP billing month (US Pacific Time), same TZ rules as
+# gcp-egress-guard.sh; a POSIX TZ string needs no tzdata.
+read_guard_billing_tz() {
+  local conf_file="$1"
+  local key value
+  local billing_tz="PST8PDT,M3.2.0,M11.1.0"
+  [ -f "$conf_file" ] || { printf '%s\n' "$billing_tz"; return 0; }
+  while IFS='=' read -r key value || [ -n "${key:-}" ]; do
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+    [ -z "$key" ] && continue
+    case "$key" in \#*) continue ;; esac
+    case "$key" in
+      BILLING_TZ)
+        value="${value%%#*}"
+        value="$(printf '%s' "$value" | tr -d '[:space:]"'\''')"
+        billing_tz="$value"
+        ;;
+    esac
+  done < "$conf_file"
+  printf '%s\n' "$billing_tz"
+}
+BILLING_TZ="$(read_guard_billing_tz /etc/gcp-egress-guard.conf)"
+NOW_MONTH="$(TZ="$BILLING_TZ" date +%Y-%m)"
 GUARD_MONTH=""
 GUARD_USED_BYTES=""
 GUARD_LAST_RAW=""
@@ -60,7 +82,7 @@ GUARD_STATE_TRIPPED=""
 if [ -f /var/lib/gcp-egress-guard/state ]; then
   while IFS='=' read -r guard_key guard_value || [ -n "${guard_key:-}" ]; do
     case "$guard_key" in
-      MONTH_UTC) GUARD_MONTH="$guard_value" ;;
+      MONTH_UTC|MONTH_PT) GUARD_MONTH="$guard_value" ;;
       USED_BYTES) GUARD_USED_BYTES="$guard_value" ;;
       LAST_RAW) GUARD_LAST_RAW="$guard_value" ;;
       BOOT_ID) GUARD_BOOT_ID="$guard_value" ;;

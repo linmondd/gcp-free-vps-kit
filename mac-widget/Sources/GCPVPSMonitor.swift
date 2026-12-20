@@ -135,6 +135,21 @@ enum AppPaths {
     static let cacheFile = "\(cacheDir)/latest_status.json"
     static let sshConfig = "\(localDir)/ssh_config"
     static let credentialsFile = "\(localDir)/credentials.txt"
+    private static func cleanConfigValue(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = value.first, first == "\"" || first == "'" {
+            let rest = value.dropFirst()
+            if let end = rest.firstIndex(of: first) {
+                return String(rest[..<end])
+            }
+            return String(rest)
+        }
+        // Unquoted values drop an inline comment introduced by whitespace + '#'.
+        if let range = value.range(of: #"\s+#.*$"#, options: .regularExpression) {
+            value = String(value[..<range.lowerBound])
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private static func readKVFile(_ path: String) -> [String: String] {
         guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [:] }
         var result: [String: String] = [:]
@@ -143,11 +158,7 @@ enum AppPaths {
             if line.isEmpty || line.hasPrefix("#") { continue }
             guard let separator = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
-            var value = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.count >= 2, let first = value.first, let last = value.last,
-               first == last, first == "\"" || first == "'" {
-                value = String(value.dropFirst().dropLast())
-            }
+            let value = cleanConfigValue(String(line[line.index(after: separator)...]))
             if !key.isEmpty { result[key] = value }
         }
         return result
@@ -171,6 +182,29 @@ enum AppPaths {
     static let sshHostAlias = "gcp-free-vps"
     static let pythonBin = "/usr/bin/python3"
     static let sshBin = "/usr/bin/ssh"
+
+    // The widget is launched by launchd, so it never sees the user's shell
+    // proxy exports. Read PROXY_URL from config.env (same precedence as
+    // scripts/common.sh) and inject it into every gcloud/ssh child process.
+    static var proxyEnvironment: [String: String] {
+        let fileValue = readKVFile(configFile)["PROXY_URL"] ?? ""
+        let environment = ProcessInfo.processInfo.environment
+        let primaryEnv = environment["PROXY_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallbackEnv = environment["GCP_VPS_PROXY_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let envValue = primaryEnv.isEmpty ? fallbackEnv : primaryEnv
+        let selected = (fileValue.isEmpty ? envValue : fileValue)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !selected.isEmpty,
+              selected.range(of: #"^(https?|socks5h?)://[^\s\"'\\]+$"#, options: .regularExpression) != nil
+        else { return [:] }
+        var env: [String: String] = [:]
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+            env[key] = selected
+        }
+        return env
+    }
 
     static var gcloudBin: String {
         let home = NSHomeDirectory()
@@ -477,6 +511,7 @@ final class MonitorStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = AppPaths.childPATH
+            AppPaths.proxyEnvironment.forEach { env[$0.key] = $0.value }
             env["GCP_VPS_KIT_ROOT"] = AppPaths.repoRoot
             env["GCP_VPS_CONFIG"] = AppPaths.configFile
 
@@ -608,6 +643,7 @@ final class MonitorStore: ObservableObject {
 
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = AppPaths.childPATH
+            AppPaths.proxyEnvironment.forEach { env[$0.key] = $0.value }
             let errPipe = Pipe()
             let errTail = BoundedDataTail(limit: 8192)
             let child: ManagedChildProcess
@@ -743,6 +779,7 @@ final class MonitorStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = AppPaths.childPATH
+            AppPaths.proxyEnvironment.forEach { env[$0.key] = $0.value }
             let errPipe = Pipe()
             let timedOutBox = LockedBox(false)
 
@@ -820,7 +857,7 @@ final class MonitorStore: ObservableObject {
                        body: "已达熔断线但 X-UI 仍在运行，请确认是否已人工解锁或立即排查。", sound: "Basso")
         } else if s.tripped == 1 && s.xui_active == false {
             notifyOnce("trip", status: s, title: "GCP VPS 已切断代理",
-                       body: String(format: "本月已达 %.0f GiB，代理已停用，下月 UTC 1 号自动恢复。", s.limit_gib), sound: "Basso")
+                       body: String(format: "本月已达 %.0f GiB，代理已停用，下个计费月（太平洋时间 1 号）自动恢复。", s.limit_gib), sound: "Basso")
         } else if s.tripped == 1 {
             notifyOnce("trip-unknown", status: s, title: "GCP VPS 熔断状态待确认",
                        body: String(format: "本月已达 %.0f GiB，但无法确认 X-UI 是否已停止。", s.limit_gib), sound: "Basso")
@@ -1192,7 +1229,7 @@ struct MonitorDashboardView: View {
             .frame(height: 8)
 
             HStack {
-                Text(String(format: "%.0fG 预警 · %.0fG 断代理 · 距 UTC 1 号清零还剩 %.1f 天", s.warn_gib, s.limit_gib, s.days_until_utc_reset))
+                Text(String(format: "%.0fG 预警 · %.0fG 断代理 · 距计费月清零（太平洋时间 1 号）还剩 %.1f 天", s.warn_gib, s.limit_gib, s.days_until_utc_reset))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
