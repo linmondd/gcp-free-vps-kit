@@ -1,0 +1,71 @@
+# 🪟 win-widget — Windows 托盘流量油表
+
+macOS 有菜单栏小组件，Windows 有**系统托盘油表**：常驻右下角，实时显示
+`已用流量/200G 额度`、`出口均速`、`费用预估`、`红线体检`，靠近 190G 预警、
+200G 熔断时自动弹窗提醒。
+
+## 功能一览
+
+- 托盘图标 = 流量进度条（绿色 <95%，橙色 ≥95%，红色 = 已熔断，灰色 = 数据异常）
+- 悬停图标：`20.0/200G(10%) 均速1.2MB/s $0.14 OK 12:00`
+- 双击图标：弹出完整状态 balloon（天数、告警明细、更新时间）
+- 右键菜单：立即刷新 / 开机自启 / 打开设置目录 / 关于 / 退出
+- 到达 190G 预警线、200G 熔断线时自动气球通知（与服务器守护脚本口径一致）
+
+## 原理
+
+```
+GcpVpsWidget.exe (托盘, 每 120s)
+   └─ wsl.exe → bash win-widget/scripts/collect.sh
+        └─ python3 mac-widget/scripts/collect_status.py  (与 mac 组件同源)
+             ├─ gcloud API: 实例/磁盘/静态IP/快照 红线体检 + 费用估算
+             └─ IAP SSH: 服务器网卡计数 → 已用 GiB / 190G / 200G
+```
+
+数据与 mac 菜单栏组件、`./scripts/check_status.sh` **完全同源同口径**。
+
+## 安装（一条命令，无需管理员权限、无需 .NET SDK）
+
+在仓库根目录的 PowerShell 里执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File win-widget\build.ps1
+```
+
+自动完成：用系统自带 .NET 编译器（无需装任何 SDK）→ 安装到
+`%LOCALAPPDATA%\GcpVpsWidget\` → 写入默认设置 → 询问是否立即启动 + 开机自启。
+
+## 配置
+
+设置文件：`%LOCALAPPDATA%\GcpVpsWidget\settings.json`
+
+```json
+{
+  "distro": "Ubuntu-22.04",
+  "repo": "/root/gcp-free-vps-kit",
+  "pollSeconds": 120
+}
+```
+
+- `distro`：WSL 发行版名称（`wsl -l -v` 查看）
+- `repo`：仓库在 WSL 内的路径
+- `pollSeconds`：轮询间隔（建议 ≥120，太小会频繁建立 IAP 连接）
+
+代理沿用仓库 `config.env` 的 `PROXY_URL`，无需重复配置。
+调试：同目录下 `last.json`（最近一次数据）、`last_error.txt`（最近一次错误）、
+`poll_trace.txt`（最近一次轮询走到哪一步）。
+
+## 卸载
+
+```powershell
+powershell -ExecutionPolicy Bypass -File win-widget\build.ps1 -Uninstall
+```
+
+移除程序、开机自启项；`settings.json` 与 `last*.json` 缓存默认保留，可手动删除。
+
+## 前提条件
+
+1. 已完成仓库部署，WSL 里 `gcloud auth login` 有效，`config.env` 与
+   `local/ssh_config` 存在（非部署机可先按 README「日常操作」补齐）。
+2. `config.env` 配好 `PROXY_URL`（国内网络必需）。
+3. 服务器处于 RUNNING（关机时图标显示灰色 ! 属正常）。

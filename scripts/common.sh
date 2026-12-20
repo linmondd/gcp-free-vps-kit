@@ -79,3 +79,24 @@ load_config_keys() {
     esac
   done < "$file"
 }
+
+# Export proxy env vars for gcloud/gsutil when the config file defines
+# PROXY_URL. Needed on networks where Google endpoints (accounts.google.com,
+# compute.googleapis.com, packages.cloud.google.com, ...) are unreachable.
+apply_gcloud_proxy() {
+  local file="${1:-}"
+  local proxy_url=""
+  if [ -n "$file" ] && [ -f "$file" ]; then
+    PROXY_URL=""
+    load_config_keys "$file" PROXY_URL
+    proxy_url="${PROXY_URL:-}"
+    unset PROXY_URL
+  fi
+  if [ -z "$proxy_url" ] && [ -n "${GCP_VPS_PROXY_URL:-}" ]; then
+    proxy_url="${GCP_VPS_PROXY_URL}"
+  fi
+  [ -n "$proxy_url" ] || return 0
+  export HTTPS_PROXY="$proxy_url" HTTP_PROXY="$proxy_url"
+  export https_proxy="$proxy_url" http_proxy="$proxy_url"
+  echo "INFO: PROXY_URL enabled; Google API traffic goes via ${proxy_url}"
+}

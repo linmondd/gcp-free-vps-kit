@@ -44,6 +44,7 @@ done
 
 LOCAL_DIR="$(resolve_local_dir "$REPO_DIR" "$CONFIG_FILE" "$CONFIG_EXPLICIT" "$LOCAL_DIR" "$LOCAL_DIR_EXPLICIT")"
 [ -f "$CONFIG_FILE" ] || { echo "ERROR: config file not found: $CONFIG_FILE (run ./deploy.sh first)" >&2; exit 1; }
+apply_gcloud_proxy "$CONFIG_FILE"
 
 RAW_JSON=""
 if ! RAW_JSON="$(GCP_VPS_KIT_ROOT="$REPO_DIR" GCP_VPS_CONFIG="$CONFIG_FILE" python3 "$COLLECTOR" --config "$CONFIG_FILE" --local-dir "$LOCAL_DIR")"; then

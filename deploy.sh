@@ -203,7 +203,7 @@ load_env_file() {
     # Empty config values must not erase defaults or explicit environment values.
     [ -z "$v" ] && continue
     case "$k" in
-      GCP_PROJECT_ID|GCP_BILLING_ACCOUNT_ID|GCP_REGION|GCP_ZONE|VM_NAME|SSH_USER|STATIC_IP_MODE|REALITY_SNI|NODE_REMARK|PANEL_PORT|WARN_GIB|LIMIT_GIB|BUDGET_AMOUNT|BUDGET_CURRENCY|CREDIT_NOTE)
+      GCP_PROJECT_ID|GCP_BILLING_ACCOUNT_ID|GCP_REGION|GCP_ZONE|VM_NAME|SSH_USER|STATIC_IP_MODE|REALITY_SNI|NODE_REMARK|PANEL_PORT|WARN_GIB|LIMIT_GIB|BUDGET_AMOUNT|BUDGET_CURRENCY|CREDIT_NOTE|PROXY_URL)
         printf -v "$k" '%s' "$v"
         ;;
     esac
@@ -211,6 +211,14 @@ load_env_file() {
 }
 
 load_env_file "$CONFIG_FILE"
+
+# PROXY_URL (optional): export proxy env for gcloud on networks where Google
+# endpoints are unreachable. Same semantics as scripts/common.sh helper.
+if [ -n "${PROXY_URL:-}" ]; then
+  export HTTPS_PROXY="$PROXY_URL" HTTP_PROXY="$PROXY_URL"
+  export https_proxy="$PROXY_URL" http_proxy="$PROXY_URL"
+  echo "INFO: PROXY_URL enabled; Google API traffic goes via ${PROXY_URL}"
+fi
 
 prompt_default() {
   local var_name="$1"

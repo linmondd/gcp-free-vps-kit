@@ -14,7 +14,7 @@
   <img alt="Zero Secrets in Repo" src="https://img.shields.io/badge/%E9%9A%90%E7%A7%81-%E9%9B%B6%E6%95%8F%E6%84%9F%E4%BF%A1%E6%81%AF%E5%85%A5%E5%BA%93-success?style=flat-square" />
 </p>
 
-[一句话了解](#-它到底是什么) · [新手名词速查](#-新手名词速查) · [保姆级 4 步上手](#-保姆级-4-步上手) · [防反撸红线](#-防反撸红线速查) · [日常操作](#-日常最常用的-4-条命令) · [常见问题](#-小白最常问的-6-个问题) · [文档导航](#-延伸文档导航)
+[一句话了解](#-它到底是什么) · [🤖 让 AI 帮你装](#-让-ai-帮你装最省心方式) · [新手名词速查](#-新手名词速查) · [保姆级 4 步上手](#-保姆级-4-步上手) · [防反撸红线](#-防反撸红线速查) · [日常操作](#-日常最常用的-4-条命令) · [常见问题](#-小白最常问的-6-个问题) · [文档导航](#-延伸文档导航)
 
 </div>
 
@@ -35,6 +35,23 @@
 >
 > - **长期免费部分（Always Free）**：1 台指定美国区域的 `e2-micro` 小型服务器 + `30GB` 标准硬盘（`pd-standard`）+ 每月前 `200 GiB` `STANDARD` 网络层出站流量（**包含发往中国大陆方向的流量**）。
 > - **唯一通常计费的部分（公网 IPv4）**：官方免费额度仅含每月 `1 小时`，超出后按公开价 **`$0.005/小时`** 计费，满月约 **`$3.65–$3.72/月`**。如果你符合条件并领取了 Google 开发者每月的 **`$10/月`** 赠金（或其他促销赠金），即可全额抵扣。
+
+---
+
+## 🤖 让 AI 帮你装（最省心方式）
+
+不想一步步复制命令？把下面**整段话**复制给你的 AI（如 WorkBuddy、Kimi、豆包等任意 AI 助手），它会替你完成剩下的全部操作——**你只需要配合两件事：重启一次电脑、在浏览器里登录一次 Google 账号**。
+
+````text
+请帮我完成 gcp-free-vps-kit（https://github.com/linmondd/gcp-free-vps-kit）的部署，我的环境是 Windows 电脑。请严格按仓库 docs/WINDOWS_CHINA.md 的指引执行，遇到问题先自行排查并把结论告诉我。全程只有两件事需要我动手：① 重启电脑；② 在浏览器里登录我的 Google 账号并点"允许"。请按以下步骤进行：
+1. 用管理员 PowerShell 运行 scripts\windows_preflight.ps1 体检，按结果选择 WSL2 或 WSL1（检测到腾讯电脑管家/360/火绒就果断用 WSL1）
+2. 在 WSL 里安装 jq、qrencode、python3 和 gcloud（apt 源不通就改用 dl.google.com 离线包）
+3. 检测 Google 域名连通性；不通就提醒我先开手机热点或启动本机代理，并在 config.env 里配置 PROXY_URL
+4. 运行 gcloud auth login 让我完成浏览器授权（WSL 下授权后自动回跳，不用复制授权码）
+5. 运行 ./deploy.sh 部署服务器（所有选项用默认推荐值即可）
+6. 部署完成后运行 ./scripts/setup_windows_client.sh 自动把节点导入 v2rayN 并开启系统代理
+7. 最后验证 Google/YouTube 连通性，把节点链接和二维码保存到 local/ 并向我汇报
+````
 
 ---
 
@@ -105,12 +122,21 @@ gcloud auth login
 
 本工具包的脚本依赖 Bash、`chmod 600` 私钥权限与 Python `fcntl` 文件锁，**请勿直接在 CMD / PowerShell 中运行，也不推荐用 Git Bash**。推荐二选一：
 
-1. **方式一：WSL2（Ubuntu，最推荐，长期运维方便）**
-   - 以管理员身份打开 PowerShell，运行 `wsl --install` 并按提示重启电脑，打开 Ubuntu 终端。
-   - 用 `apt` 安装 `jq`、`qrencode`、`openssh-client`、`curl`、`python3`、`openssl`，再按 [Google Cloud 官方文档](https://cloud.google.com/sdk/docs/install#deb) 安装 `google-cloud-cli`。
+1. **方式一：WSL（推荐，长期运维方便）**
+   - 先把仓库克隆下来，用**管理员 PowerShell** 跑一次体检，它会自动告诉你该走哪条路：
+
+   ```powershell
+   git clone https://github.com/linmondd/gcp-free-vps-kit.git
+   powershell -ExecutionPolicy Bypass -File gcp-free-vps-kit\scripts\windows_preflight.ps1
+   ```
+
+   体检会检查：安全软件是否拦截 WSL2（腾讯电脑管家/360/火绒是已知元凶，提前知道可**省一次重启**）、Google 域名是否可达（不可达需先备代理，之后在 `config.env` 配 `PROXY_URL`）。详细排障对照见 **[docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md)**（含 WSL1 兜底、离线包装 gcloud、极速装 Ubuntu 等国内专线方案）。
+   - 按体检结果装 WSL2；若被安全软件拦截就用 **WSL1**（本工具包全功能兼容），安装命令见 [docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md) 第 2 节。
+   - 用 `apt` 安装 `jq`、`qrencode`、`openssh-client`、`curl`、`python3`、`openssl`，再装 `google-cloud-cli`（apt 源被墙时改用 dl.google.com 离线包，见第 4 节）。
    - 登录账号时若无法自动弹出浏览器，请改用：`gcloud auth login --no-launch-browser`（复制终端链接到 Windows 浏览器点确认，再把授权码贴回终端）。
    - **关键红线**：下一步请把仓库克隆到 WSL 自己的 Linux 目录（例如 `~/gcp-free-vps-kit`），**不要放到 `/mnt/c/...` 等 Windows 盘符目录**，否则 `chmod 600` 不生效，SSH 私钥会因权限过宽被拒连。
    - 小技巧：生成二维码后在 WSL2 中运行 `explorer.exe ./local` 可直接打开文件夹查看 PNG；运行 `./scripts/open_panel.sh` 后，直接用 Windows 浏览器（Chrome / Edge）访问终端打印的 `http://127.0.0.1:<端口>/...` 即可打开 3X-UI 后台。
+   - **Windows 客户端零操作**：部署完成后在 WSL 里运行 `./scripts/setup_windows_client.sh --v2rayn-dir <v2rayN安装目录>`，自动完成导入节点 + 开启系统代理（幂等，可反复跑）。
 2. **方式二：Google Cloud Shell（免安装最快建机）**
    - 直接登录 [Google Cloud Console](https://console.cloud.google.com/)，点击右上角 **Cloud Shell** 图标打开网页终端执行 `./deploy.sh`。
    - 完成后复制终端打印的 `vless://...` 链接即可导入客户端，并记得自行妥善备份 `./local/` 中的凭据与密钥。
@@ -189,7 +215,7 @@ bash mac-widget/build.sh
 > [!NOTE]
 > 到达 `190 GiB` 时，服务器本身**只记日志**；桌面弹窗提醒需要安装这个可选的 `mac-widget` 才会触发。弹窗由系统 `osascript` 发出，macOS 可能将其归属为 **「脚本编辑器（Script Editor）」**，首次使用请到 **「系统设置 → 通知」** 中允许它发送通知。
 >
-> *(Windows / Linux 用户无法安装 `mac-widget`，日常直接运行 `./scripts/check_status.sh` 即可查看同样的红线体检、流量与预估账单。)*
+> *(Linux 用户无法安装 `mac-widget`，日常直接运行 `./scripts/check_status.sh` 即可查看同样的红线体检、流量与预估账单；**Windows 用户**可安装常驻托盘油表 `win-widget/`，见 [win-widget/README.md](win-widget/README.md)。)*
 
 ---
 
@@ -276,10 +302,14 @@ gcp-free-vps-kit/
 │   ├── generate_qr.sh            # 重生成终端 + PNG 二维码，支持拉起 Mac 小火箭
 │   ├── open_panel.sh             # 通过 IAP SSH 加密隧道打开本地 3X-UI 后台
 │   ├── check_status.sh           # 终端版一键体检红线、已用流量与当月已计粗估
-│   └── teardown.sh               # 销毁实例与关联静态 IP（默认保留项目级防火墙）
+│   ├── teardown.sh               # 销毁实例与关联静态 IP（默认保留项目级防火墙）
+│   ├── setup_windows_client.sh   # 一键接管 Windows v2rayN：写库导入节点+开系统代理
+│   └── windows_preflight.ps1     # Windows 装机前体检（安全软件/Google 连通性）
 ├── mac-widget/                   # macOS 原生菜单栏/桌面悬浮监控小组件
+├── win-widget/                   # Windows 托盘流量油表（免 SDK 编译，见 win-widget/README.md）
 └── docs/
     ├── CLIENT_IMPORT.md          # Mac / iOS 小火箭防踩坑指南 & 安卓 v2rayNG 导入
+    ├── WINDOWS_CHINA.md          # 国内 Windows 专线：WSL1 兜底/离线包/代理/v2rayN
     ├── BILLING_AND_REDLINES.md   # 计费规则、会员停续影响、账单核对与台湾机房对比
     └── SECURITY_NOTES.md         # 端口收敛、IAP 隧道与流量守护安全设计说明
 ```
@@ -323,9 +353,11 @@ cp config.env.example config.env
 | 文档 | 里面讲什么 | 什么时候看 |
 | :--- | :--- | :--- |
 | [docs/CLIENT_IMPORT.md](docs/CLIENT_IMPORT.md) | Mac / iOS 小火箭防踩坑指南 & 安卓 v2rayNG 导入 | 扫码报错、导入失败时 |
+| [docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md) | 国内 Windows 专线：WSL1 兜底、极速装 WSL/gcloud、代理配置、v2rayN 一键接管 | 在 Windows（尤其国内网络）上部署或排障时 |
 | [docs/BILLING_AND_REDLINES.md](docs/BILLING_AND_REDLINES.md) | 详细计费规则、停续会员影响、24h/48h 账单核对与美西 vs 台湾对比 | 想彻底算清账或考虑换台湾机房时 |
 | [docs/SECURITY_NOTES.md](docs/SECURITY_NOTES.md) | 最小公网暴露面、IAP 加密隧道与网卡级 Fail-Closed 守护原理 | 想审计安全边界或二次改造时 |
 | [mac-widget/README.md](mac-widget/README.md) | macOS 菜单栏小组件功能、编译、通知授权与卸载方法 | 打算安装或卸载 Mac 油表小组件时 |
+| [win-widget/README.md](win-widget/README.md) | Windows 托盘油表：流量进度图标、出口均速、费用预估、预警/熔断弹窗 | Windows 用户想要常驻流量监控时 |
 
 ---
 

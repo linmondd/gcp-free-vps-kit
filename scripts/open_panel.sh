@@ -45,6 +45,7 @@ CRED_FILE="${LOCAL_DIR}/credentials.txt"
 SSH_CFG="${LOCAL_DIR}/ssh_config"
 
 [ -f "$CONFIG_FILE" ] || { echo "ERROR: config file not found: $CONFIG_FILE" >&2; exit 1; }
+apply_gcloud_proxy "$CONFIG_FILE"
 [ -f "$CRED_FILE" ] || { echo "ERROR: $CRED_FILE not found (run ./deploy.sh first)" >&2; exit 1; }
 [ -f "$SSH_CFG" ] || { echo "ERROR: $SSH_CFG not found (run ./deploy.sh first)" >&2; exit 1; }
 

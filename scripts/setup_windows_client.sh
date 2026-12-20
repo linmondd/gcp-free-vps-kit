@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# One-command takeover of the Windows v2rayN client:
+#   1. read the vless:// node link (from --uri or ./local/credentials.txt)
+#   2. upsert the node into v2rayN's SQLite profile database (idempotent)
+#   3. patch guiNConfig.json: select the node + enable system proxy
+#      (patch-only; every other user setting is preserved)
+#   4. restart v2rayN and verify the local socks port can reach Google
+#
+# Run inside WSL (v1 or v2). Windows path example for --v2rayn-dir:
+#   C:\Users\<you>\Tools\v2rayN   or   C:/Users/<you>/Tools/v2rayN
+set -euo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+. "${SCRIPT_DIR}/common.sh"
+
+V2RAYN_DIR=""
+URI=""
+SHOW_HELP=0
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/setup_windows_client.sh --v2rayn-dir <path> [options]
+
+Required:
+  --v2rayn-dir <path>   Windows install dir of v2rayN, e.g. C:\Users\you\Tools\v2rayN
+                        (auto-detected under common locations if omitted)
+
+Options:
+  --uri <vless://...>   Node link; default: read from ./local/credentials.txt
+  --local-dir <dir>     State dir holding credentials.txt (default: ./local)
+  -h, --help            Show this help
+
+Examples:
+  ./scripts/setup_windows_client.sh --v2rayn-dir 'C:\Users\me\Tools\v2rayN'
+  ./scripts/setup_windows_client.sh --v2rayn-dir /mnt/c/Users/me/Tools/v2rayN \
+      --uri 'vless://uuid@1.2.3.4:443?security=reality&...'
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --v2rayn-dir) require_option_value "$@"; V2RAYN_DIR="$2"; shift 2 ;;
+    --uri)        require_option_value "$@"; URI="$2"; shift 2 ;;
+    --local-dir)  require_option_value "$@"; LOCAL_DIR="$2"; shift 2 ;;
+    -h|--help)    SHOW_HELP=1; shift ;;
+    *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
+  esac
+done
+
+[ "$SHOW_HELP" -eq 1 ] && { usage; exit 0; }
+
+LOCAL_DIR="${LOCAL_DIR:-${REPO_DIR}/local}"
+
+# ---------------------------------------------------------------- resolve URI
+if [ -z "$URI" ]; then
+  CRED_FILE="${LOCAL_DIR}/credentials.txt"
+  [ -f "$CRED_FILE" ] || {
+    echo "ERROR: node link not found. Provide --uri 'vless://...' or run" >&2
+    echo "       generate_qr.sh first so ${CRED_FILE} exists." >&2
+    exit 1
+  }
+  URI="$(grep -oE 'vless://[^[:space:]"'\''>]+' "$CRED_FILE" | head -n 1 || true)"
+  [ -n "$URI" ] || URI="$(grep -E '^SHADOWROCKET_URI=' "$CRED_FILE" | head -n 1 | cut -d= -f2- | tr -d '"'\''')"
+  [ -n "$URI" ] || { echo "ERROR: no vless:// link inside $CRED_FILE" >&2; exit 1; }
+  echo "INFO: node link read from ${CRED_FILE}"
+fi
+
+# ------------------------------------------------- resolve v2rayN install dir
+win_to_mnt() {
+  # C:\Users\me\... | C:/Users/me/... | /mnt/c/Users/me/... -> /mnt/c/Users/me/...
+  local p="$1"
+  if [[ "$p" == /mnt/* ]]; then
+    printf '%s\n' "$p"
+    return 0
+  fi
+  local drive="${p:0:1}"
+  local rest="${p:2}"
+  rest="${rest//\\//}"
+  printf '/mnt/%s%s\n' "$(printf '%s' "$drive" | tr 'A-Z' 'a-z')" "$rest"
+}
+
+if [ -z "$V2RAYN_DIR" ]; then
+  for candidate in /mnt/c/Users/*/Tools/v2rayN*/v2rayN.exe \
+                   /mnt/c/Users/*/Downloads/v2rayN*/v2rayN.exe \
+                   /mnt/c/Program\ Files/v2rayN*/v2rayN.exe; do
+    [ -f "$candidate" ] || continue
+    V2RAYN_DIR="$(dirname "$candidate")"
+    break
+  done
+fi
+[ -n "$V2RAYN_DIR" ] || { echo "ERROR: v2rayN not found; pass --v2rayn-dir." >&2; exit 1; }
+
+MNT_DIR="$(win_to_mnt "$V2RAYN_DIR")"
+DB_FILE="${MNT_DIR}/guiConfigs/guiNDB.db"
+CFG_FILE="${MNT_DIR}/guiConfigs/guiNConfig.json"
+[ -f "${MNT_DIR}/v2rayN.exe" ] || { echo "ERROR: v2rayN.exe not found in ${MNT_DIR}" >&2; exit 1; }
+[ -f "$DB_FILE" ] || { echo "ERROR: ${DB_FILE} not found; start v2rayN once and retry." >&2; exit 1; }
+echo "INFO: v2rayN dir = ${MNT_DIR}"
+
+# ------------------------------------------------------------ stop v2rayN
+if tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe; then
+  echo "INFO: stopping v2rayN..."
+  taskkill.exe /F /IM v2rayN.exe >/dev/null 2>&1 || true
+  sleep 2
+fi
+
+# -------------------------------------------- write node + config (one shot)
+export KIT_URI="$URI" KIT_DB="$DB_FILE" KIT_CFG="$CFG_FILE"
+python3 <<'PY'
+import json
+import os
+import sqlite3
+import sys
+import uuid
+from urllib.parse import parse_qs, unquote, urlparse
+
+uri = os.environ["KIT_URI"]
+db_path = os.environ["KIT_DB"]
+cfg_path = os.environ["KIT_CFG"]
+
+parsed = urlparse(uri)
+if parsed.scheme != "vless":
+    sys.exit("ERROR: only vless:// links are supported")
+password = unquote(parsed.username or "")
+address = parsed.hostname or ""
+port = parsed.port or 443
+qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+remark = unquote(parsed.fragment or "gcp-free-vps")
+
+if qs.get("security", "") != "reality":
+    sys.exit("ERROR: link is not VLESS+Reality (security=%s)" % qs.get("security"))
+if not qs.get("pbk"):
+    sys.exit("ERROR: link is missing the Reality public key (pbk)")
+
+proto_extra = {"Flow": qs.get("flow", "xtls-rprx-vision"),
+               "VlessEncryption": qs.get("encryption", "none")}
+
+columns = {
+    "ConfigType": 5,            # EConfigType.VLESS
+    "ConfigVersion": 4,         # current v2rayN v7 profile schema version
+    "Subid": "",
+    "IsSub": 0,
+    "PreSocksPort": None,
+    "DisplayLog": 1,
+    "Remarks": remark,
+    "Address": address,
+    "Port": port,
+    "Password": password,       # v2rayN v7 stores the VLESS UUID here
+    "Username": "",
+    "Network": qs.get("type", "tcp") or "tcp",
+    "HeaderType": qs.get("headerType", "none") or "none",
+    "RequestHost": "",
+    "Path": "",
+    "StreamSecurity": "reality",
+    "AllowInsecure": "",
+    "Sni": qs.get("sni", ""),
+    "Alpn": "",
+    "Fingerprint": qs.get("fp", "chrome") or "chrome",
+    "PublicKey": qs.get("pbk", ""),
+    "ShortId": qs.get("sid", ""),
+    "SpiderX": qs.get("spx", "/") or "/",
+    "MuxEnabled": 0,            # xtls-rprx-vision requires Mux off
+    "CoreType": None,           # default core (Xray)
+    "ProtoExtra": json.dumps(proto_extra, ensure_ascii=False),
+}
+
+conn = sqlite3.connect(db_path)
+cur = conn.cursor()
+cols = [r[1] for r in cur.execute("PRAGMA table_info(ProfileItem)")]
+required = {"IndexId", "ConfigType", "ConfigVersion", "Remarks", "Address",
+            "Port", "Password", "StreamSecurity", "Sni", "PublicKey",
+            "ShortId", "ProtoExtra"}
+missing = required - set(cols)
+if missing:
+    sys.exit("ERROR: ProfileItem schema missing columns %s; "
+             "your v2rayN version is incompatible, please report." % sorted(missing))
+
+row = cur.execute(
+    "SELECT IndexId FROM ProfileItem WHERE Address=? AND Port=? AND Password=?",
+    (address, port, password),
+).fetchone()
+if row:
+    index_id = row[0]
+    assignments = ", ".join(f"{k}=?" for k in columns)
+    cur.execute(f"UPDATE ProfileItem SET {assignments} WHERE IndexId=?",
+                (*columns.values(), index_id))
+    print(f"INFO: updated existing profile {index_id}")
+else:
+    index_id = str(uuid.uuid4())
+    all_cols = ["IndexId", *columns.keys()]
+    placeholders = ", ".join("?" for _ in all_cols)
+    cur.execute(
+        f"INSERT INTO ProfileItem ({', '.join(all_cols)}) VALUES ({placeholders})",
+        (index_id, *columns.values()),
+    )
+    print(f"INFO: inserted new profile {index_id}")
+conn.commit()
+conn.close()
+
+cfg = {}
+if os.path.exists(cfg_path):
+    try:
+        with open(cfg_path, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f) or {}
+    except json.JSONDecodeError as e:
+        sys.exit(f"ERROR: cannot parse {cfg_path}: {e}")
+if not isinstance(cfg, dict):
+    cfg = {}
+cfg["IndexId"] = index_id
+spy = cfg.get("SystemProxyItem")
+if not isinstance(spy, dict):
+    spy = {}
+spy["SysProxyType"] = 1  # ESysProxyType.ForcedChange
+cfg["SystemProxyItem"] = spy
+tmp = cfg_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+os.replace(tmp, cfg_path)
+print("INFO: guiNConfig.json patched (IndexId + system proxy enabled)")
+PY
+
+# ------------------------------------------------------------ start v2rayN
+echo "INFO: starting v2rayN..."
+( cd "$MNT_DIR" && nohup ./v2rayN.exe >/dev/null 2>&1 & ) || true
+
+# ------------------------------------------------------------- verification
+PORT_UP=""
+for _ in $(seq 1 25); do
+  if (echo > /dev/tcp/127.0.0.1/10808) 2>/dev/null; then
+    PORT_UP="1"
+    break
+  fi
+  sleep 1
+done
+[ -n "$PORT_UP" ] || { echo "ERROR: v2rayN did not open 127.0.0.1:10808 in time." >&2; exit 1; }
+
+sleep 3
+CODE="$(curl -s -m 20 -x socks5h://127.0.0.1:10808 -o /dev/null -w '%{http_code}' \
+  https://www.google.com/generate_204 || true)"
+if [ "$CODE" = "204" ]; then
+  echo ""
+  echo "OK: node imported, system proxy enabled via v2rayN, Google reachable."
+else
+  echo "WARN: local port is up but Google test returned '${CODE}'." >&2
+  echo "      Check the server side (x-ui running? 443 open?)." >&2
+  exit 1
+fi

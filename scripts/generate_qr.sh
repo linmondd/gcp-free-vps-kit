@@ -113,6 +113,7 @@ if [ "$REFRESH_IP" -eq 1 ]; then
   VM_NAME=""
   STATIC_IP_MODE=""
   load_config_keys "$CONFIG_FILE" GCP_PROJECT_ID GCP_ZONE VM_NAME STATIC_IP_MODE
+  apply_gcloud_proxy "$CONFIG_FILE"
   [ -n "$GCP_PROJECT_ID" ] && [ -n "$GCP_ZONE" ] && [ -n "$VM_NAME" ] || {
     echo "ERROR: GCP_PROJECT_ID/GCP_ZONE/VM_NAME missing in $CONFIG_FILE" >&2
     exit 1

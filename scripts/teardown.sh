@@ -67,6 +67,7 @@ GCP_ZONE=""
 GCP_REGION=""
 VM_NAME=""
 load_config_keys "$CONFIG_FILE" GCP_PROJECT_ID GCP_ZONE GCP_REGION VM_NAME
+apply_gcloud_proxy "$CONFIG_FILE"
 [ -n "$GCP_REGION" ] || GCP_REGION="${GCP_ZONE%-*}"
 
 [ -n "$GCP_PROJECT_ID" ] && [ -n "$GCP_ZONE" ] && [ -n "$GCP_REGION" ] && [ -n "$VM_NAME" ] || {
