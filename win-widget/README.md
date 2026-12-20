@@ -6,7 +6,7 @@ macOS 有菜单栏小组件，Windows 有**系统托盘油表**：常驻右下�
 
 ## 功能一览
 
-- 托盘图标 = 流量进度条（绿色 <95%，橙色 ≥95%，红色 = 已熔断，灰色 = 数据异常）
+- 托盘图标 = 流量进度条（绿色 `<95%` 且体检正常，橙色 `≥95%` / 已达预警 / 红线体检有告警，红色 `≥100%` / 已熔断，灰色 `!` = 数据异常 / 拉取失败 / 服务器未处于 `RUNNING`）
 - 悬停图标：`20.0/200G(10%) 均速1.2MB/s $0.14 OK 12:00`
 - 双击图标：弹出完整状态 balloon（天数、告警明细、更新时间）
 - 右键菜单：立即刷新 / 开机自启 / 打开设置目录 / 关于 / 退出
@@ -58,10 +58,14 @@ powershell -ExecutionPolicy Bypass -File win-widget\build.ps1
 ## 卸载
 
 ```powershell
+# 默认卸载：移除程序与开机自启项，保留 settings.json 与缓存
 powershell -ExecutionPolicy Bypass -File win-widget\build.ps1 -Uninstall
+
+# 彻底卸载：同时删除 settings.json 与所有缓存
+powershell -ExecutionPolicy Bypass -File win-widget\build.ps1 -Uninstall -Purge
 ```
 
-移除程序、开机自启项；`settings.json` 与 `last*.json` 缓存默认保留，可手动删除。注意这些缓存含 GCP 项目 ID、公网 IP 与费用估算，属本机隐私，不要打包分享（见 [SECURITY.md](../SECURITY.md)）。
+默认仅移除 `GcpVpsWidget.exe` 与开机自启项，`settings.json`、`alert_state.json` 与 `last*.json` 缓存会保留（如需全部清空请加 `-Purge`）。注意这些缓存含 GCP 项目 ID、公网 IP 与费用估算，属本机隐私，不要打包分享（见 [SECURITY.md](../SECURITY.md)）。
 
 ## 前提条件
 

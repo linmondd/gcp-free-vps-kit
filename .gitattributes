@@ -1,5 +1,7 @@
 # Shell scripts are executed inside WSL/Linux (via bash); CRLF breaks sourcing.
 *.sh    text eol=lf
+.githooks/* text eol=lf
+*.py    text eol=lf
 # PowerShell runs natively on Windows.
 *.ps1   text eol=crlf
 *.cs    text eol=lf

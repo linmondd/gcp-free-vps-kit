@@ -189,14 +189,26 @@ trim_whitespace() {
 # quote (inline comments after it are ignored); unquoted values drop "  # ...".
 parse_env_value() {
   local value="$1"
+  local q rest inner tail trimmed_tail
   case "$value" in
-    \"*)
-      value="${value#\"}"
-      case "$value" in *\"*) value="${value%%\"*}" ;; esac
-      ;;
-    \'*)
-      value="${value#\'}"
-      case "$value" in *\'*) value="${value%%\'*}" ;; esac
+    \"*|\'*)
+      q="${value:0:1}"
+      rest="${value:1}"
+      case "$rest" in
+        *"$q"*)
+          inner="${rest%%"$q"*}"
+          tail="${rest#"$inner$q"}"
+          trimmed_tail="$(trim_whitespace "$tail")"
+          if [ -z "$trimmed_tail" ] || [[ "$trimmed_tail" == \#* ]]; then
+            value="$inner"
+          elif [ "${#value}" -ge 2 ] && [ "${value: -1}" = "$q" ]; then
+            value="${value:1:${#value}-2}"
+          fi
+          ;;
+        *)
+          value="$rest"
+          ;;
+      esac
       ;;
     *)
       value="${value%%[[:space:]]#*}"
@@ -207,7 +219,7 @@ parse_env_value() {
 }
 
 redact_proxy_url() {
-  printf '%s' "$1" | sed -E 's#(://)[^/@[:space:]]+@#\1***@#'
+  printf '%s' "$1" | sed -E 's#(://)[^/[:space:]]+@#\1***@#'
 }
 
 load_env_file() {
@@ -231,6 +243,10 @@ load_env_file() {
 }
 
 load_env_file "$CONFIG_FILE"
+PROXY_URL="$(trim_whitespace "${PROXY_URL:-}")"
+if [ -z "$PROXY_URL" ] && [ -n "${GCP_VPS_PROXY_URL:-}" ]; then
+  PROXY_URL="$(trim_whitespace "$GCP_VPS_PROXY_URL")"
+fi
 
 # PROXY_URL (optional): export proxy env for gcloud on networks where Google
 # endpoints are unreachable. Same semantics as scripts/common.sh helper.

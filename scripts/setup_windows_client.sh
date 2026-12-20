@@ -17,7 +17,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 V2RAYN_DIR=""
 URI=""
-SOCKS_PORT="10808"
+SOCKS_PORT=""
 SHOW_HELP=0
 
 usage() {
@@ -31,13 +31,13 @@ Required:
 Options:
   --uri <vless://...>   Node link; default: read from ./local/credentials.txt
   --local-dir <dir>     State dir holding credentials.txt (default: ./local)
-  --socks-port <port>   v2rayN local socks port (default: 10808)
+  --socks-port <port>   v2rayN local socks port (default: read guiNConfig.json Inbound[0].LocalPort, fallback 10808)
   -h, --help            Show this help
 
 Examples:
   ./scripts/setup_windows_client.sh --v2rayn-dir 'C:\Users\me\Tools\v2rayN'
   ./scripts/setup_windows_client.sh --v2rayn-dir /mnt/c/Users/me/Tools/v2rayN \
-      --uri 'vless://uuid@1.2.3.4:443?security=reality&...'
+      --uri 'vless://<UUID>@<IP>:443?security=reality&...'
 EOF
 }
 
@@ -52,12 +52,14 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] && [ "$SOCKS_PORT" -ge 1 ] && [ "$SOCKS_PORT" -le 65535 ] || {
-  echo "ERROR: invalid --socks-port '$SOCKS_PORT'" >&2
-  exit 1
-}
-
 [ "$SHOW_HELP" -eq 1 ] && { usage; exit 0; }
+
+if [ -n "$SOCKS_PORT" ]; then
+  [[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] && [ "$SOCKS_PORT" -ge 1 ] && [ "$SOCKS_PORT" -le 65535 ] || {
+    echo "ERROR: invalid --socks-port '$SOCKS_PORT'" >&2
+    exit 1
+  }
+fi
 
 LOCAL_DIR="${LOCAL_DIR:-${REPO_DIR}/local}"
 
@@ -79,11 +81,12 @@ fi
 
 # Validate the URI BEFORE killing v2rayN or touching any of its files, so a
 # bad link can never leave the user with a stopped client and a dead proxy.
-python3 - "$URI" <<'PY'
+KIT_URI="$URI" python3 <<'PY'
+import os
 import sys
 from urllib.parse import parse_qs, urlparse
 
-parsed = urlparse(sys.argv[1])
+parsed = urlparse(os.environ["KIT_URI"])
 qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
 if parsed.scheme != "vless":
     sys.exit("ERROR: only vless:// links are supported")
@@ -109,6 +112,13 @@ win_to_mnt() {
     printf '%s\n' "$p"
     return 0
   fi
+  if command -v wslpath >/dev/null 2>&1; then
+    local converted
+    if converted="$(wslpath -u "$p" 2>/dev/null)" && [ -n "$converted" ]; then
+      printf '%s\n' "$converted"
+      return 0
+    fi
+  fi
   local drive="${p:0:1}"
   local rest="${p:2}"
   rest="${rest//\\//}"
@@ -133,7 +143,7 @@ CFG_FILE="${MNT_DIR}/guiConfigs/guiNConfig.json"
 [ -f "$DB_FILE" ] || { echo "ERROR: ${DB_FILE} not found; start v2rayN once and retry." >&2; exit 1; }
 echo "INFO: v2rayN dir = ${MNT_DIR}"
 
-KIT_DB="$DB_FILE" KIT_CFG="$CFG_FILE" python3 <<'PY'
+DETECTED_PORT="$(KIT_DB="$DB_FILE" KIT_CFG="$CFG_FILE" KIT_USER_PORT="$SOCKS_PORT" python3 <<'PY'
 import json
 import os
 import sqlite3
@@ -142,6 +152,8 @@ from pathlib import Path
 
 db_path = os.environ["KIT_DB"]
 cfg_path = os.environ["KIT_CFG"]
+user_port = os.environ.get("KIT_USER_PORT", "").strip()
+cfg = {}
 if os.path.exists(cfg_path):
     try:
         with open(cfg_path, "r", encoding="utf-8-sig") as f:
@@ -157,9 +169,14 @@ conn = None
 try:
     conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     cols = [r[1] for r in conn.execute("PRAGMA table_info(ProfileItem)")]
-    required = {"IndexId", "ConfigType", "ConfigVersion", "Remarks", "Address",
-                "Port", "Password", "StreamSecurity", "Sni", "PublicKey",
-                "ShortId", "ProtoExtra"}
+    required = {
+        "IndexId", "ConfigType", "ConfigVersion", "Subid", "IsSub",
+        "PreSocksPort", "DisplayLog", "Remarks", "Address", "Port",
+        "Password", "Username", "Network", "HeaderType", "RequestHost",
+        "Path", "StreamSecurity", "AllowInsecure", "Sni", "Alpn",
+        "Fingerprint", "PublicKey", "ShortId", "SpiderX", "MuxEnabled",
+        "CoreType", "ProtoExtra",
+    }
     missing = required - set(cols)
     if missing:
         sys.exit("ERROR: ProfileItem schema missing columns %s; "
@@ -169,12 +186,26 @@ except sqlite3.Error as exc:
 finally:
     if conn is not None:
         conn.close()
+
+resolved_port = 10808
+if user_port:
+    resolved_port = int(user_port)
+else:
+    inbound = cfg.get("Inbound")
+    if isinstance(inbound, list) and inbound and isinstance(inbound[0], dict):
+        candidate = inbound[0].get("LocalPort")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and 1 <= candidate <= 65535:
+            resolved_port = candidate
+print(resolved_port)
 PY
+)"
+SOCKS_PORT="$DETECTED_PORT"
+echo "INFO: local socks port = ${SOCKS_PORT}"
 
 # ------------------------------------------------------------ stop v2rayN
 if tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe; then
-  echo "INFO: stopping v2rayN..."
-  taskkill.exe /F /IM v2rayN.exe >/dev/null 2>&1 || true
+  echo "INFO: stopping v2rayN (process tree)..."
+  taskkill.exe /F /T /IM v2rayN.exe >/dev/null 2>&1 || true
   for _ in $(seq 1 10); do
     tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe || break
     sleep 1
@@ -186,9 +217,26 @@ if tasklist.exe /FI "IMAGENAME eq v2rayN.exe" 2>/dev/null | grep -qi v2rayN.exe;
 fi
 
 # Back up both files before modifying anything, so an interrupted write is
-# always recoverable.
+# always recoverable. Use SQLite's online backup API to handle WAL/journal safely.
 BACKUP_TAG=".gcp-vps-kit-backup.$(date +%Y%m%d%H%M%S)"
-cp -p "$DB_FILE" "${DB_FILE}${BACKUP_TAG}"
+KIT_SRC_DB="$DB_FILE" KIT_BAK_DB="${DB_FILE}${BACKUP_TAG}" python3 <<'PY'
+import os
+import sqlite3
+from pathlib import Path
+
+src_path = os.environ["KIT_SRC_DB"]
+dst_path = os.environ["KIT_BAK_DB"]
+src = sqlite3.connect(Path(src_path).resolve().as_uri() + "?mode=ro", uri=True)
+try:
+    dst = sqlite3.connect(dst_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+finally:
+    src.close()
+PY
+chmod 600 "${DB_FILE}${BACKUP_TAG}" 2>/dev/null || true
 if [ -f "$CFG_FILE" ]; then
   cp -p "$CFG_FILE" "${CFG_FILE}${BACKUP_TAG}"
 fi
@@ -302,7 +350,16 @@ PY
 
 # ------------------------------------------------------------ start v2rayN
 echo "INFO: starting v2rayN..."
-( cd "$MNT_DIR" && nohup ./v2rayN.exe >/dev/null 2>&1 & ) || true
+if command -v wslpath >/dev/null 2>&1; then
+  WIN_DIR="$(wslpath -w "$MNT_DIR")"
+else
+  mnt_rest="${MNT_DIR#/mnt/}"
+  drive="${mnt_rest%%/*}"
+  sub="${mnt_rest#*/}"
+  drive_up="$(printf '%s' "$drive" | tr 'a-z' 'A-Z')"
+  WIN_DIR="${drive_up}:\\${sub//\//\\}"
+fi
+cmd.exe /c start "" /D "$WIN_DIR" v2rayN.exe >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------- verification
 # 127.0.0.1 inside WSL2 (default NAT mode) is WSL itself, NOT the Windows host
@@ -324,11 +381,24 @@ while IFS= read -r h; do
   [ -n "$h" ] && HOSTS+=("$h")
 done < <(host_candidates)
 
+port_is_open() {
+  python3 - "$1" "$2" <<'PY'
+import socket
+import sys
+
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2.0):
+        sys.exit(0)
+except OSError:
+    sys.exit(1)
+PY
+}
+
 PORT_UP=""
 SELECTED_HOST=""
 for _ in $(seq 1 25); do
   for h in "${HOSTS[@]}"; do
-    if (echo > "/dev/tcp/${h}/${SOCKS_PORT}") 2>/dev/null; then
+    if port_is_open "$h" "$SOCKS_PORT"; then
       PORT_UP="1"
       SELECTED_HOST="$h"
       break 2

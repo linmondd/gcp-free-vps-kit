@@ -65,7 +65,7 @@ read_guard_billing_tz() {
       BILLING_TZ)
         value="${value%%#*}"
         value="$(printf '%s' "$value" | tr -d '[:space:]"'\''')"
-        billing_tz="$value"
+        [ -n "$value" ] && billing_tz="$value"
         ;;
     esac
   done < "$conf_file"

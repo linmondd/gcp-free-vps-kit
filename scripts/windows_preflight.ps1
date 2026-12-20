@@ -12,7 +12,6 @@
 # ==============================================================================
 
 $ErrorActionPreference = 'Continue'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 function Section($title) { Write-Host "`n== $title ==" -ForegroundColor Cyan }
 function Ok($msg)   { Write-Host "  [OK]   $msg" -ForegroundColor Green }
@@ -20,6 +19,7 @@ function Warn($msg) { Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
 function Bad($msg)  { Write-Host "  [FAIL] $msg" -ForegroundColor Red }
 
 $script:hypervisorBlockers = @()
+$script:virtDisabled = $false
 
 # ------------------------------------------------------------ 1. admin & OS
 Section "系统环境"
@@ -36,6 +36,8 @@ if ($build -ge 19041) {
 }
 
 # ------------------------------------------------------------ 2. firmware virtualization
+# Do NOT force [Console]::OutputEncoding = UTF8 before systeminfo: Chinese Windows
+# emits GBK/CP936 and forcing UTF-8 causes mojibake and missed detections.
 Section "虚拟化固件状态"
 $si = systeminfo
 $virtLines = $si | Select-String -Pattern 'Hyper-V|固件|虚拟化|Firmware|虚拟' | ForEach-Object { $_.Line.Trim() }
@@ -43,6 +45,7 @@ if ($virtLines) {
     $virtLines | ForEach-Object {
         # Do NOT paint everything green: "固件中已启用虚拟化: 否" is a failure.
         if ($_ -match '(:\s*|：\s*)(否|No|Disabled|未启用|未开启)\b' -or $_ -match '(否|Disabled|未启用|未开启)\s*$') {
+            $script:virtDisabled = $true
             Warn $_
         } elseif ($_ -match '(是|Yes|Enabled|已启用)\s*$') {
             Ok $_
@@ -73,29 +76,45 @@ if (-not $avList) {
 
 # ------------------------------------------------------------ 4. WSL state
 Section "WSL 状态"
-$wslFeat = dism.exe /online /get-features /format:table | Select-String 'Microsoft-Windows-Subsystem-Linux|VirtualMachinePlatform'
-$wslFeatureLines = @($wslFeat | ForEach-Object { $_.Line.Trim() })
-if ($wslFeatureLines.Count -gt 0) {
-    $wslFeatureLines | ForEach-Object {
-        if ($_ -match 'Disabled|已禁用|未启用') {
-            Warn $_
-        } elseif ($_ -match 'Enabled|已启用') {
-            Ok $_
-        } else {
-            Write-Host "  [INFO] $_"
-        }
+$wslFeatureEnabled = $false
+$vmPlatformEnabled = $false
+try {
+    $wslFeatObj = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -ErrorAction Stop
+    if ($wslFeatObj.State -eq 'Enabled') {
+        $wslFeatureEnabled = $true
+        Ok "Microsoft-Windows-Subsystem-Linux: Enabled"
+    } else {
+        Warn "Microsoft-Windows-Subsystem-Linux: $($wslFeatObj.State)"
     }
-} else {
-    Warn "读取功能状态失败"
+} catch {
+    Warn "读取 Microsoft-Windows-Subsystem-Linux 状态失败: $($_.Exception.Message)"
 }
-$wslFeatureEnabled = @($wslFeatureLines | Where-Object { $_ -match 'Microsoft-Windows-Subsystem-Linux' -and $_ -match 'Enabled|已启用' }).Count -gt 0
-$vmPlatformEnabled = @($wslFeatureLines | Where-Object { $_ -match 'VirtualMachinePlatform' -and $_ -match 'Enabled|已启用' }).Count -gt 0
+try {
+    $vmpObj = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -ErrorAction Stop
+    if ($vmpObj.State -eq 'Enabled') {
+        $vmPlatformEnabled = $true
+        Ok "VirtualMachinePlatform: Enabled"
+    } else {
+        Warn "VirtualMachinePlatform: $($vmpObj.State)"
+    }
+} catch {
+    Warn "读取 VirtualMachinePlatform 状态失败: $($_.Exception.Message)"
+}
+
 if ($wslFeatureEnabled -and $vmPlatformEnabled) {
     Ok "WSL2 所需功能已启用"
+    $prevWslUtf8 = $env:WSL_UTF8
     try {
-        wsl.exe -l -v 2>$null | Out-Null
-        wsl.exe -l -v 2>&1 | Where-Object { $_ -and $_ -notmatch '适用于|Linux 的 Windows' } | ForEach-Object { Ok $_ }
-    } catch { }
+        $env:WSL_UTF8 = '1'
+        $wslLines = @(wsl.exe -l -v 2>&1 | ForEach-Object { ("$_" -replace "`0", '').Trim() } | Where-Object { $_ -and $_ -notmatch '适用于|Linux 的 Windows' })
+        if ($LASTEXITCODE -eq 0 -and $wslLines.Count -gt 0) {
+            $wslLines | ForEach-Object { Ok $_ }
+        } elseif ($wslLines.Count -gt 0) {
+            $wslLines | ForEach-Object { Write-Host "  [INFO] $_" }
+        }
+    } catch { } finally {
+        if ($null -eq $prevWslUtf8) { Remove-Item Env:WSL_UTF8 -ErrorAction SilentlyContinue } else { $env:WSL_UTF8 = $prevWslUtf8 }
+    }
 } else {
     Warn "WSL2 所需功能尚未全部启用。启用命令（需重启一次）:"
     Write-Host '    dism.exe /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart' -ForegroundColor DarkGray
@@ -110,6 +129,10 @@ if ($proxyReg.ProxyEnable -eq 1) {
 } else {
     Warn "系统代理未开启"
 }
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+} catch { }
 Add-Type -AssemblyName System.Net.Http
 
 function Test-Google($name, $url, [switch]$UseSystemProxy) {
@@ -119,6 +142,7 @@ function Test-Google($name, $url, [switch]$UseSystemProxy) {
     $handler.UseProxy = $UseSystemProxy.IsPresent
     $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
     $client.Timeout = [TimeSpan]::FromSeconds(6)
+    $resp = $null
     try {
         # ANY HTTP response (200/302/403/404...) proves the host is reachable.
         # Invoke-WebRequest threw on 4xx, which made compute.googleapis.com and
@@ -135,6 +159,7 @@ function Test-Google($name, $url, [switch]$UseSystemProxy) {
         if ($UseSystemProxy) { Warn "$name 经系统代理也不可达 → $msg" } else { Bad "$name 直连不可达（无 HTTP 响应）→ $msg" }
         return $false
     } finally {
+        if ($null -ne $resp) { $resp.Dispose() }
         $client.Dispose()
         $handler.Dispose()
     }
@@ -159,9 +184,16 @@ Section "结论与下一步"
 if ($script:hypervisorBlockers) {
     Write-Host "  推荐路线：WSL1（避开安全软件拦截，零额外操作）" -ForegroundColor Yellow
     Write-Host "    见 docs/WINDOWS_CHINA.md 第 2/3 节：wsl --set-default-version 1 + wsl --import" -ForegroundColor DarkGray
+} elseif ($script:virtDisabled) {
+    Write-Host "  注意：systeminfo 报告 BIOS 虚拟化可能未启用" -ForegroundColor Yellow
+    Write-Host "    请先在 BIOS 中开启 VT-x / SVM 后再装 WSL2，或直接改用 WSL1（零额外操作）" -ForegroundColor DarkGray
+} elseif ($build -lt 19041) {
+    Write-Host "  注意：当前 Windows 版本 (Build $build < 19041) 较旧" -ForegroundColor Yellow
+    Write-Host "    请按 docs/WINDOWS_CHINA.md 第 2 节使用 DISM + wsl --import 安装路线" -ForegroundColor DarkGray
 } else {
     Write-Host "  推荐路线：WSL2" -ForegroundColor Green
 }
+
 if (-not $accountsOk -or -not $apiOk) {
     Write-Host "  Google 域名直连不可达：首次 gcloud 登录前请先准备可用代理" -ForegroundColor Yellow
     Write-Host "    在 config.env 配置 PROXY_URL（脚本自动生效）" -ForegroundColor DarkGray
@@ -170,5 +202,6 @@ if (-not $accountsOk -or -not $apiOk) {
     Write-Host "    或改用 WSL1 / mirrored 网络模式后才用 127.0.0.1。详见 docs/WINDOWS_CHINA.md 第 5.1 节" -ForegroundColor DarkGray
 } else {
     Write-Host "  Google 域名直连可用：无需代理，按 README 主线走即可" -ForegroundColor Green
+    Write-Host "  提示：如果你当前开启了 TUN 模式 VPN，直连检测也会显示可达；若关闭 VPN，WSL 内仍需配置 PROXY_URL。" -ForegroundColor DarkGray
 }
 Write-Host "`n  体检完成，全程未改动任何设置。" -ForegroundColor Cyan

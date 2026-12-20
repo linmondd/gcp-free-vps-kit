@@ -4,11 +4,11 @@
 
 **零基础也能一键搭建的 Google Cloud 永久免费层专属 VPS 工具包**
 
-自带 **190G 预警 / 200G 自动断代理** 网卡级防超额守护 · **小火箭 / v2rayNG** 开箱二维码 · **macOS 菜单栏实时流量油表**
+自带 **190G 预警 / 200G 自动断代理** 网卡级防超额守护 · **小火箭 / v2rayN / v2rayNG** 开箱导入 · **macOS 菜单栏 / Windows 托盘实时流量油表**
 
 <p>
   <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square" />
-  <img alt="Platform: macOS & Linux" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey.svg?style=flat-square" />
+  <img alt="Platform: macOS, Linux & Windows" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg?style=flat-square" />
   <img alt="Google Cloud Always Free" src="https://img.shields.io/badge/GCP-Always%20Free-4285F4?style=flat-square&logo=googlecloud&logoColor=white" />
   <img alt="Egress Guard: 190G / 200G" src="https://img.shields.io/badge/Guard-190G%20%E9%A2%84%E8%AD%A6%20%2F%20200G%20%E6%96%AD%E4%BB%A3%E7%90%86-2ea44f?style=flat-square" />
   <img alt="Zero Secrets in Repo" src="https://img.shields.io/badge/%E9%9A%90%E7%A7%81-%E9%9B%B6%E6%95%8F%E6%84%9F%E4%BF%A1%E6%81%AF%E5%85%A5%E5%BA%93-success?style=flat-square" />
@@ -46,7 +46,7 @@
 请帮我完成 gcp-free-vps-kit（https://github.com/linmondd/gcp-free-vps-kit）的部署，我的环境是 Windows 电脑。请严格按仓库 docs/WINDOWS_CHINA.md 的指引执行，遇到问题先自行排查并把结论告诉我。全程只有两件事需要我动手：① 重启电脑；② 在浏览器里登录我的 Google 账号并点"允许"。请按以下步骤进行：
 1. 用管理员 PowerShell 运行 scripts\windows_preflight.ps1 体检，按结果选择 WSL2 或 WSL1（检测到腾讯电脑管家/360/火绒就果断用 WSL1）
 2. 在 WSL 里安装 jq、qrencode、python3 和 gcloud（apt 源不通就改用 dl.google.com 离线包）
-3. 检测 Google 域名连通性；不通就提醒我先开手机热点或启动本机代理，并在 config.env 里配置 PROXY_URL
+3. 检测 Google 域名连通性；不通就提醒我先启动本机可用代理，在 config.env 里配置 PROXY_URL（运行 gcloud auth login 前也在当前终端临时执行 export HTTPS_PROXY=... HTTP_PROXY=...）
 4. 运行 gcloud auth login 让我完成浏览器授权（WSL 下授权后自动回跳，不用复制授权码）
 5. 运行 ./deploy.sh 部署服务器（所有选项用默认推荐值即可）
 6. 部署完成后运行 ./scripts/setup_windows_client.sh 自动把节点导入 v2rayN 并开启系统代理
@@ -139,7 +139,7 @@ gcloud auth login
    - 登录账号时若无法自动弹出浏览器，请改用：`gcloud auth login --no-launch-browser`（复制终端链接到 Windows 浏览器点确认，再把授权码贴回终端）。
    - **关键红线**：下一步请把仓库克隆到 WSL 自己的 Linux 目录（例如 `~/gcp-free-vps-kit`），**不要放到 `/mnt/c/...` 等 Windows 盘符目录**，否则 `chmod 600` 不生效，SSH 私钥会因权限过宽被拒连。
    - 小技巧：生成二维码后在 WSL2 中运行 `explorer.exe ./local` 可直接打开文件夹查看 PNG；运行 `./scripts/open_panel.sh` 后，直接用 Windows 浏览器（Chrome / Edge）访问终端打印的 `http://127.0.0.1:<端口>/...` 即可打开 3X-UI 后台。
-   - **Windows 客户端零操作**：部署完成后在 WSL 里运行 `./scripts/setup_windows_client.sh --v2rayn-dir <v2rayN安装目录>`，自动完成导入节点 + 开启系统代理（幂等，可反复跑）。
+   - **Windows 客户端零操作**：部署完成后在 WSL 里运行 `./scripts/setup_windows_client.sh --v2rayn-dir <v2rayN安装目录>`（仅读取默认 `./local/credentials.txt` 或 `--local-dir` 指定的目录，不支持 `--config`），自动完成导入节点 + 开启系统代理（幂等，可反复跑）。
 2. **方式二：Google Cloud Shell（免安装最快建机）**
    - 直接登录 [Google Cloud Console](https://console.cloud.google.com/)，点击右上角 **Cloud Shell** 图标打开网页终端执行 `./deploy.sh`。
    - 完成后复制终端打印的 `vless://...` 链接即可导入客户端，并记得自行妥善备份 `./local/` 中的凭据与密钥。
@@ -183,7 +183,7 @@ cd gcp-free-vps-kit
 
 - **iPhone / iPad（Shadowrocket 小火箭）**：打开小火箭 → 在 **「首页」** 点右上角 **`+`** 或扫码按钮 → 扫描终端里打印的二维码，或者直接识别图片 `./local/shadowrocket-vless-qr.png`。
 - **Android（v2rayNG）**：打开 v2rayNG → 右上角 **`+`** → **「扫描二维码」**，扫终端或 PNG 图片即可。
-- **Windows 电脑端（v2rayN / Clash Verge Rev / Hiddify）**：Windows 没有小火箭，`--open-shadowrocket` 也仅限 macOS；直接复制终端输出的 `vless://...` 链接，在 **v2rayN** 主界面按 **`Ctrl + V`** 即可一键粘贴导入。
+- **Windows 电脑端（v2rayN / Clash Verge Rev / Hiddify）**：Windows 没有小火箭，`--open-shadowrocket` 也仅限 macOS；使用 **v2rayN**（先启动一次生成数据库）可在 WSL 里运行 `./scripts/setup_windows_client.sh --v2rayn-dir <v2rayN目录>` 一键导入并开启系统代理，也可以直接复制终端输出的 `vless://...` 链接在 v2rayN 主界面按 **`Ctrl + V`** 手动粘贴导入。
 - **Mac 版小火箭（Apple Silicon M 系列 Mac）**：运行下面一行命令会自动拉起导入，或者把终端里输出的 `vless://...` 链接粘贴到小火箭 **「首页」**：
 
 ```bash
@@ -201,7 +201,7 @@ cd gcp-free-vps-kit
 
 ---
 
-### 第 4 步（可选）：安装 Mac 顶部菜单栏监控小组件
+### 第 4 步（可选）：安装桌面流量监控小组件（Mac 菜单栏 / Windows 托盘）
 
 如果你用的是 **macOS 14 或更高版本** 的 Mac，可以再花 1 分钟装一个超省心的原生轻量小组件（不占 Dock 栏，还能点 **📌** 钉在桌面上悬浮）：
 
@@ -290,7 +290,8 @@ bash mac-widget/build.sh
 > `STANDARD` 层更适合日常 AI 工具、查资料、2K 视频等单人轻量场景。如果当地晚上跨境 UDP 丢包较明显，可以通过 `./scripts/open_panel.sh` 打开后台后按需追加端口 `443/udp` 的 Hysteria2 入站（防火墙和 200G 熔断脚本都已兼容 UDP 443）。
 
 **6. 监控小组件不想要了怎么彻底卸干净？**
-> 运行 `bash mac-widget/build.sh --uninstall` 即可移除菜单栏 App、登录自启项和偏好设置（不会自动删历史缓存 `mac-widget/cache/`，需要的话可手动删除）。
+> - **macOS**：运行 `bash mac-widget/build.sh --uninstall` 即可移除菜单栏 App、登录自启项和偏好设置（不会自动删历史缓存 `mac-widget/cache/`，需要的话可手动删除）。
+> - **Windows**：在仓库根目录 PowerShell 运行 `powershell -ExecutionPolicy Bypass -File win-widget\build.ps1 -Uninstall` 移除程序与开机自启项（保留 `settings.json` 与缓存）；如需连设置和缓存一并删除，加上 `-Purge`。
 
 ---
 
@@ -339,7 +340,7 @@ cp config.env.example config.env
 ./deploy.sh --yes
 ```
 
-如果你需要同时管理多台机器或多套 GCP 项目，部署与全部 `scripts/*.sh` 均支持：
+如果你需要同时管理多台机器或多套 GCP 项目，部署与除 `setup_windows_client.sh` 外的 `scripts/*.sh` 均支持（`setup_windows_client.sh` 仅支持 `--local-dir`，不支持 `--config`）：
 
 - `--config <path>`（或环境变量 `GCP_VPS_CONFIG`）：指定配置文件；
 - `--local-dir <dir>`：显式指定本地状态目录。

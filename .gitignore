@@ -14,11 +14,16 @@ local/
 credentials.txt
 ssh_config
 *.png
+*.jpg
+*.jpeg
+*.webp
 *.key
 *.pem
 id_ed25519*
 id_rsa*
 *.sqlite*
+*.db
+*.db.*
 *.bak
 *.tmp
 *.tmp.*

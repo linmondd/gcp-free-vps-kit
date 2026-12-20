@@ -1,4 +1,4 @@
-// GcpVpsWidget - Windows system-tray traffic gauge for gcp-free-vps-kit.
+﻿// GcpVpsWidget - Windows system-tray traffic gauge for gcp-free-vps-kit.
 // Mirrors the macOS menu-bar widget: egress used / 200 GiB quota, average
 // egress speed, gross cost estimate, red-line health, warn/trip alerts.
 //
@@ -7,12 +7,14 @@
 // Compiled with the built-in .NET Framework csc.exe - no SDK required.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -23,6 +25,7 @@ namespace GcpVpsWidget
     internal sealed class StatusData
     {
         public string updated_at;
+        public string month_utc;
         public string project_id;
         public string zone;
         public string instance_name;
@@ -50,14 +53,26 @@ namespace GcpVpsWidget
         public int pollSeconds = 120;
     }
 
+    internal sealed class AlertState
+    {
+        public string month = "";
+        public bool warned;
+        public bool tripped;
+    }
+
     internal static class Program
     {
         [STAThread]
         private static void Main()
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new WidgetContext());
+            bool createdNew;
+            using (var mutex = new Mutex(true, @"Local\GcpVpsWidget_SingleInstance", out createdNew))
+            {
+                if (!createdNew) return;
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new WidgetContext());
+            }
         }
     }
 
@@ -65,48 +80,60 @@ namespace GcpVpsWidget
     {
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunName = "GcpVpsWidget";
+        private static readonly char[] ForbiddenChars = new char[] { '"', '\'', '\r', '\n', ';', '&', '|', '`', '$' };
 
         private readonly NotifyIcon _notify;
+        private readonly ContextMenuStrip _menu;
         private readonly Control _sync;   // hidden control: thread-marshal target
         private readonly System.Windows.Forms.Timer _timer;
+        private readonly System.Windows.Forms.Timer _startupTimer;
         private readonly Settings _settings;
         private readonly string _settingsPath;
+        private readonly string _alertStatePath;
+        private readonly string _configError;
+        private AlertState _alertState;
+        private volatile bool _disposing;
         private bool _polling;
         private StatusData _last;
         private string _lastError = "尚未获取数据";
         private long? _prevBytes;
         private DateTime _prevTime;
         private double? _avgRateBps;   // egress bytes/sec averaged between polls
-        private bool _wasWarned;
-        private bool _wasTripped;
 
         public WidgetContext()
         {
-            _settingsPath = Path.Combine(
+            var dataDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "GcpVpsWidget", "settings.json");
-            _settings = LoadSettings();
+                "GcpVpsWidget");
+            _settingsPath = Path.Combine(dataDir, "settings.json");
+            _alertStatePath = Path.Combine(dataDir, "alert_state.json");
+            string cfgErr;
+            _settings = LoadSettings(out cfgErr);
+            _configError = cfgErr;
+            _settings.pollSeconds = Math.Max(30, Math.Min(3600, _settings.pollSeconds));
+            _alertState = LoadAlertState();
 
             _sync = new Control();
             var forceHandle = _sync.Handle; // created on the UI thread, so Invoke works
 
+            _menu = BuildMenu();
             _notify = new NotifyIcon
             {
                 Visible = true,
-                ContextMenuStrip = BuildMenu(),
-                Text = "GCP VPS: 正在获取数据..."
+                ContextMenuStrip = _menu,
+                Text = "GCP VPS 监控：正在首次拉取..."
             };
             _notify.DoubleClick += (s, e) => { Poll(); ShowSummaryBalloon(); };
             UpdateIcon(null, State.Idle);
 
-            _timer = new System.Windows.Forms.Timer { Interval = Math.Max(30, _settings.pollSeconds) * 1000 };
+            _timer = new System.Windows.Forms.Timer { Interval = _settings.pollSeconds * 1000 };
             _timer.Tick += (s, e) => Poll();
             _timer.Start();
 
             // First poll shortly after startup so the tray shows data quickly.
-            var startup = new System.Windows.Forms.Timer { Interval = 3000 };
-            startup.Tick += (s, e) => { startup.Stop(); Poll(); };
-            startup.Start();
+            _startupTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            _startupTimer.Tick += (s, e) => { _startupTimer.Stop(); Poll(); };
+            _startupTimer.Start();
         }
 
         private enum State { Ok, Warn, Tripped, Error, Idle }
@@ -114,29 +141,69 @@ namespace GcpVpsWidget
         private Icon _currentIcon;
 
         // ------------------------------------------------------------ settings
-        private Settings LoadSettings()
+        private Settings LoadSettings(out string error)
         {
+            error = null;
             try
             {
                 if (File.Exists(_settingsPath))
                 {
-                    var json = File.ReadAllText(_settingsPath);
+                    var json = File.ReadAllText(_settingsPath, Encoding.UTF8);
                     var s = new JavaScriptSerializer().Deserialize<Settings>(json);
-                    if (s != null && !string.IsNullOrWhiteSpace(s.repo)) return s;
+                    if (s == null)
+                    {
+                        error = "settings.json 解析为空";
+                        return new Settings();
+                    }
+                    error = ValidateSettings(s);
+                    return s;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                error = "settings.json 读取失败: " + ex.Message;
+            }
             return new Settings();
         }
 
-        private void SaveSettings()
+        private static string ValidateSettings(Settings s)
+        {
+            if (string.IsNullOrWhiteSpace(s.distro) || s.distro.IndexOfAny(ForbiddenChars) >= 0)
+                return "settings.json 中的 distro 包含非法字符";
+            if (string.IsNullOrWhiteSpace(s.repo) || !s.repo.StartsWith("/") || s.repo.IndexOfAny(ForbiddenChars) >= 0)
+                return "settings.json 中的 repo 必须以 / 开头且不含特殊字符";
+            return null;
+        }
+
+        private AlertState LoadAlertState()
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath));
-                File.WriteAllText(_settingsPath, new JavaScriptSerializer().Serialize(_settings));
+                if (File.Exists(_alertStatePath))
+                {
+                    var json = File.ReadAllText(_alertStatePath, Encoding.UTF8);
+                    var state = new JavaScriptSerializer().Deserialize<AlertState>(json);
+                    if (state != null) return state;
+                }
             }
             catch { }
+            return new AlertState();
+        }
+
+        private void SaveAlertState()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_alertStatePath));
+                File.WriteAllText(_alertStatePath, new JavaScriptSerializer().Serialize(_alertState), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static string QuoteArg(string value)
+        {
+            if (value == null) return "\"\"";
+            return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
         }
 
         // ---------------------------------------------------------------- menu
@@ -157,8 +224,9 @@ namespace GcpVpsWidget
             var openDir = new ToolStripMenuItem("打开设置目录");
             openDir.Click += (s, e) =>
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath));
-                Process.Start("explorer.exe", Path.GetDirectoryName(_settingsPath));
+                var dir = Path.GetDirectoryName(_settingsPath);
+                Directory.CreateDirectory(dir);
+                Process.Start("explorer.exe", QuoteArg(dir));
             };
 
             var about = new ToolStripMenuItem("关于");
@@ -189,16 +257,26 @@ namespace GcpVpsWidget
             using (var key = Registry.CurrentUser.OpenSubKey(RunKey, true))
             {
                 if (key == null) return;
-                if (enable) key.SetValue(RunName, Application.ExecutablePath);
+                if (enable) key.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
                 else key.DeleteValue(RunName, false);
             }
         }
 
         private void Quit()
         {
+            _disposing = true;
+            _startupTimer.Stop();
+            _startupTimer.Dispose();
             _timer.Stop();
+            _timer.Dispose();
             _notify.Visible = false;
             _notify.Dispose();
+            _menu.Dispose();
+            if (_currentIcon != null)
+            {
+                _currentIcon.Dispose();
+                _currentIcon = null;
+            }
             _sync.Dispose();
             Application.Exit();
         }
@@ -206,7 +284,7 @@ namespace GcpVpsWidget
         // ---------------------------------------------------------------- data
         private void Poll()
         {
-            if (_polling) return;
+            if (_disposing || _polling) return;
             _polling = true;
             Task.Run(() =>
             {
@@ -229,16 +307,22 @@ namespace GcpVpsWidget
 
         private void PollBody()
         {
+            if (_disposing) return;
             Heartbeat("start");
             StatusData data = null;
             string err = null;
             try
             {
+                if (_configError != null)
+                {
+                    throw new Exception(_configError);
+                }
+                var scriptPath = _settings.repo.TrimEnd('/') + "/win-widget/scripts/collect.sh";
                 var psi = new ProcessStartInfo
                 {
                     FileName = "wsl.exe",
-                    Arguments = string.Format("-d {0} -e bash \"{1}/win-widget/scripts/collect.sh\" \"{1}\"",
-                        _settings.distro, _settings.repo),
+                    Arguments = string.Format("-d {0} -e bash {1} {2}",
+                        QuoteArg(_settings.distro), QuoteArg(scriptPath), QuoteArg(_settings.repo)),
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -259,10 +343,18 @@ namespace GcpVpsWidget
                     }
                     Heartbeat("streams-done");
                     proc.WaitForExit();
-                    string json = FindJson(stdout.Result);
+                    if (proc.ExitCode != 0)
+                    {
+                        string detail = string.IsNullOrWhiteSpace(stderr.Result) ? stdout.Result : stderr.Result;
+                        throw new Exception("wsl/collect failed (exit " + proc.ExitCode + "): " + Truncate(detail.Trim(), 200));
+                    }
+                    var ser = new JavaScriptSerializer();
+                    string json = FindJson(stdout.Result, ser);
                     if (json == null)
-                        throw new Exception("no JSON in collector output: " + stderr.Result);
-                    data = new JavaScriptSerializer().Deserialize<StatusData>(json);
+                        throw new Exception("no valid JSON object in collector output: " + stderr.Result);
+                    data = ser.Deserialize<StatusData>(json);
+                    if (data == null)
+                        throw new Exception("collector JSON deserialized to null");
                     Heartbeat("deserialized");
                 }
             }
@@ -271,6 +363,7 @@ namespace GcpVpsWidget
                 err = ex.Message;
             }
 
+            if (_disposing || _sync.IsDisposed || !_sync.IsHandleCreated) return;
             try
             {
                 _sync.BeginInvoke(new MethodInvoker(() => Synchronize(data, err)));
@@ -278,8 +371,11 @@ namespace GcpVpsWidget
             }
             catch (Exception ex)
             {
-                try { File.WriteAllText(Path.Combine(Path.GetDirectoryName(_settingsPath), "last_error.txt"),
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\nMARSHAL FAIL: " + ex); } catch { }
+                if (!_disposing)
+                {
+                    try { File.WriteAllText(Path.Combine(Path.GetDirectoryName(_settingsPath), "last_error.txt"),
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\nMARSHAL FAIL: " + ex); } catch { }
+                }
             }
         }
 
@@ -295,17 +391,45 @@ namespace GcpVpsWidget
             catch { }
         }
 
-        private static string FindJson(string stdout)
+        private static bool IsJsonObject(string text, JavaScriptSerializer ser)
+        {
+            try
+            {
+                return ser.DeserializeObject(text) is Dictionary<string, object>;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string FindJson(string stdout, JavaScriptSerializer ser)
         {
             if (string.IsNullOrEmpty(stdout)) return null;
-            int start = stdout.IndexOf('{');
-            int end = stdout.LastIndexOf('}');
-            if (start < 0 || end <= start) return null;
-            return stdout.Substring(start, end - start + 1);
+            string trimmed = stdout.Trim();
+            if (trimmed.StartsWith("{") && trimmed.EndsWith("}") && IsJsonObject(trimmed, ser))
+            {
+                return trimmed;
+            }
+            int end = trimmed.LastIndexOf('}');
+            if (end <= 0) return null;
+            int attempts = 0;
+            int idx = end;
+            while (idx >= 0 && attempts < 50)
+            {
+                int start = trimmed.LastIndexOf('{', idx);
+                if (start < 0) break;
+                string candidate = trimmed.Substring(start, end - start + 1);
+                if (IsJsonObject(candidate, ser)) return candidate;
+                idx = start - 1;
+                attempts++;
+            }
+            return null;
         }
 
         private void Synchronize(StatusData data, string err)
         {
+            if (_disposing || _sync.IsDisposed) return;
             Heartbeat("sync-enter");
             try
             {
@@ -320,6 +444,7 @@ namespace GcpVpsWidget
 
         private void SynchronizeBody(StatusData data, string err)
         {
+            if (_disposing || _sync.IsDisposed) return;
             if (_sync.InvokeRequired) { _sync.BeginInvoke(new MethodInvoker(() => Synchronize(data, err))); return; }
 
             if (err != null)
@@ -346,22 +471,65 @@ namespace GcpVpsWidget
             _last = data;
             _lastError = null;
 
-            double? pct = (data.used_gib.HasValue && data.limit_gib.GetValueOrDefault(200) > 0)
-                ? data.used_gib.Value / data.limit_gib.Value * 100.0
-                : (double?)null;
+            double lim = data.limit_gib.GetValueOrDefault(200.0);
+            if (lim <= 0) lim = 200.0;
+            double? pct = data.used_gib.HasValue ? (double?)(data.used_gib.Value / lim * 100.0) : null;
 
             var state = State.Ok;
-            if (Truthy(data.tripped)) state = State.Tripped;
-            else if (Truthy(data.warned) || (pct ?? 0) >= 95.0) state = State.Warn;
-            if (data.errors != null && data.errors.Length > 0 && data.used_gib == null) state = State.Error;
+            bool vmRunning = string.Equals(data.vm_status, "RUNNING", StringComparison.OrdinalIgnoreCase);
+            if (!vmRunning || !data.used_gib.HasValue)
+            {
+                state = State.Error;
+            }
+            else if (Truthy(data.tripped) || (pct.HasValue && pct.Value >= 100.0))
+            {
+                state = State.Tripped;
+            }
+            else if (Truthy(data.warned) || (pct.HasValue && pct.Value >= 95.0) || !Truthy(data.health_ok))
+            {
+                state = State.Warn;
+            }
             UpdateIcon(pct, state);
 
-            if (Truthy(data.warned) && !_wasWarned && !Truthy(data.tripped))
-                Balloon("流量预警", "已用 " + F1(data.used_gib) + " GiB，接近 " + F0(data.warn_gib) + " GiB 预警线。");
-            if (Truthy(data.tripped) && !_wasTripped)
-                Balloon("流量熔断", "已用 " + F1(data.used_gib) + " GiB 超过 " + F0(data.limit_gib) + " GiB，代理已自动停止，下个计费月（太平洋时间 1 号）自动恢复。");
-            _wasWarned = Truthy(data.warned);
-            _wasTripped = Truthy(data.tripped);
+            string monthKey = !string.IsNullOrEmpty(data.month_utc) ? data.month_utc : DateTime.UtcNow.ToString("yyyy-MM");
+            bool alertStateDirty = false;
+            if (_alertState.month != monthKey)
+            {
+                _alertState = new AlertState { month = monthKey, warned = false, tripped = false };
+                alertStateDirty = true;
+            }
+            if (data.tripped != null)
+            {
+                bool trippedNow = Truthy(data.tripped);
+                if (trippedNow && !_alertState.tripped)
+                {
+                    Balloon("流量熔断", "已用 " + F1(data.used_gib) + " GiB 超过 " + lim.ToString("0") + " GiB，代理已自动停止，下个计费月（太平洋时间 1 号）自动恢复。");
+                    _alertState.tripped = true;
+                    alertStateDirty = true;
+                }
+                else if (!trippedNow && _alertState.tripped)
+                {
+                    _alertState.tripped = false;
+                    alertStateDirty = true;
+                }
+            }
+            if (data.warned != null)
+            {
+                bool warnedNow = Truthy(data.warned);
+                bool trippedNow = data.tripped != null && Truthy(data.tripped);
+                if (warnedNow && !_alertState.warned && !trippedNow)
+                {
+                    Balloon("流量预警", "已用 " + F1(data.used_gib) + " GiB，接近 " + F0(data.warn_gib) + " GiB 预警线。");
+                    _alertState.warned = true;
+                    alertStateDirty = true;
+                }
+                else if (!warnedNow && _alertState.warned)
+                {
+                    _alertState.warned = false;
+                    alertStateDirty = true;
+                }
+            }
+            if (alertStateDirty) SaveAlertState();
             WriteStateFile(data, null);
         }
 
@@ -397,6 +565,7 @@ namespace GcpVpsWidget
         // ---------------------------------------------------------------- view
         private void UpdateIcon(double? pct, State state)
         {
+            if (_disposing || _sync.IsDisposed) return;
             if (_sync.InvokeRequired) { _sync.BeginInvoke(new MethodInvoker(() => UpdateIcon(pct, state))); return; }
 
             var old = _currentIcon;
@@ -408,17 +577,23 @@ namespace GcpVpsWidget
 
         private string BuildTooltip(double? pct, State state)
         {
+            if (state == State.Idle) return "GCP VPS 监控：正在首次拉取...";
             var sb = new StringBuilder();
             sb.Append("☁ ");
-            if (state == State.Error) { sb.Append("获取失败: ").Append(Truncate(_lastError, 30)); return sb.ToString(); }
+            if (state == State.Error && !string.IsNullOrEmpty(_lastError)) { sb.Append("获取失败: ").Append(Truncate(_lastError, 30)); return sb.ToString(); }
             if (_last != null && _last.used_gib.HasValue)
             {
-                sb.Append(F1(_last.used_gib)).Append("/").Append(F0(_last.limit_gib)).Append("G(").Append(F1(pct)).Append("%)");
+                double lim = _last.limit_gib.GetValueOrDefault(200.0);
+                if (lim <= 0) lim = 200.0;
+                sb.Append(F1(_last.used_gib)).Append("/").Append(lim.ToString("0")).Append("G(").Append(F1(pct)).Append("%)");
             }
             else sb.Append("暂无流量数据");
             if (_avgRateBps.HasValue) sb.Append(" 均速").Append(FmtRate(_avgRateBps.Value));
             if (_last != null && _last.est_total_gross_usd.HasValue) sb.Append(" $").Append(_last.est_total_gross_usd.Value.ToString("0.00"));
-            sb.Append((_last != null && Truthy(_last.health_ok)) ? " OK" : " 告警");
+            if (state == State.Error && _last != null && !string.Equals(_last.vm_status, "RUNNING", StringComparison.OrdinalIgnoreCase))
+                sb.Append(" ").Append(string.IsNullOrEmpty(_last.vm_status) ? "异常" : _last.vm_status);
+            else
+                sb.Append((_last != null && Truthy(_last.health_ok)) ? " OK" : " 告警");
             if (_last != null && Truthy(_last.tripped)) sb.Append(" 熔断");
             sb.Append(" ").Append(DateTime.Now.ToString("HH:mm"));
             return Truncate(sb.ToString(), 63);

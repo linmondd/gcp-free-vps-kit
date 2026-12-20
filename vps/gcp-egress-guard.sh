@@ -47,7 +47,7 @@ if [ -e "$CONF_FILE" ] || [ -L "$CONF_FILE" ]; then
       SENTINEL_FILE) SENTINEL_FILE="$cv" ;;
       LOCK_FILE)     LOCK_FILE="$cv" ;;
       UNLOCK_FLAG)   UNLOCK_FLAG="$cv" ;;
-      BILLING_TZ)    BILLING_TZ="$cv" ;;
+      BILLING_TZ)    [ -n "$cv" ] && BILLING_TZ="$cv" ;;
     esac
   done < "$CONF_FILE"
 fi

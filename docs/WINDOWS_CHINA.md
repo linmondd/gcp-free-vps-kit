@@ -23,9 +23,9 @@
 | `packages.cloud.google.com`（gcloud apt 源） | ❌ 被阻断 | **不要走 apt 装 gcloud** |
 | `accounts.google.com`（登录页） | ❌ 被阻断 | 登录必须借代理 |
 | `compute.googleapis.com` 等 API | ❌ 被阻断 | gcloud 命令必须带代理 |
-| **IAP 隧道**（`35.235.240.0/20:443`） | ✅ 实测可直连 | SSH 管理通道不受影响 |
+| **IAP 隧道**（VM 入站防火墙 `35.235.240.0/20:443`；本机连 `tunnel.cloudproxy.app:443` 与 OAuth/Compute API） | ⚠️ 需本机代理完成鉴权 | 实测部分网络可直连隧道数据面，但 `gcloud` 鉴权与 API 仍需代理 |
 
-**结论**：gcloud 的一切 HTTPS API 和登录页都需要代理；但软件下载、服务器 SSH 管理不需要。
+**结论**：gcloud 的一切 HTTPS API 和登录页都需要代理；`35.235.240.0/20` 是谷歌侧到 **VM 入站防火墙** 的来源网段，本机 IAP 客户端实际连接 `tunnel.cloudproxy.app:443` 与 OAuth/Compute API，因此启动 IAP 隧道前仍需保证代理可用。
 
 ---
 
@@ -54,17 +54,17 @@ wsl --set-default-version 2
 # 下载 Ubuntu 22.04 rootfs（约 340MB，实测可达 10MB/s）
 curl.exe -L -o "$env:TEMP\ubuntu.tar.gz" "https://cloud-images.ubuntu.com/wsl/jammy/current/ubuntu-jammy-wsl-amd64-ubuntu22.04lts.rootfs.tar.gz"
 # 校验 SHA256（可选但推荐）：对比 https://cloud-images.ubuntu.com/wsl/jammy/current/SHA256SUMS
-wsl --import Ubuntu-22.04 F:\WSL\Ubuntu2204 "$env:TEMP\ubuntu.tar.gz" --version 2
+wsl --import Ubuntu-22.04 "$env:LOCALAPPDATA\WSL\Ubuntu2204" "$env:TEMP\ubuntu.tar.gz" --version 2
 ```
 
 **WSL2 被安全软件拦截的机器**（见第 3 节判断）：把上面最后一行换成 `--version 1` 即可，本工具包全部功能在 WSL1 下工作正常：
 
 ```powershell
 wsl --set-default-version 1
-wsl --import Ubuntu-22.04 F:\WSL\Ubuntu2204 "$env:TEMP\ubuntu.tar.gz" --version 1
+wsl --import Ubuntu-22.04 "$env:LOCALAPPDATA\WSL\Ubuntu2204" "$env:TEMP\ubuntu.tar.gz" --version 1
 ```
 
-> **红线不变**：仓库克隆到 WSL 自己的 Linux 目录（如 `/root/gcp-free-vps-kit`），不要放 `/mnt/f/...`，否则 SSH 私钥权限不受保护。
+> **红线不变**：仓库克隆到 WSL 自己的 Linux 目录（如 `/root/gcp-free-vps-kit`），不要放 `/mnt/c/...`，否则 SSH 私钥权限不受保护。
 
 ---
 
@@ -101,6 +101,7 @@ Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | Se
 
 ```bash
 curl -fsSL -o /tmp/gcloud.tar.gz https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz
+# 可选但推荐：前往 Google Cloud CLI 官方文档核对对应版本的 SHA256（sha256sum /tmp/gcloud.tar.gz）
 sudo tar -xzf /tmp/gcloud.tar.gz -C /usr/local
 # 注意：解压出来的目录叫 google-cloud-sdk（不是 google-cloud-cli）
 sudo ln -sf /usr/local/google-cloud-sdk/bin/gcloud  /usr/local/bin/gcloud
@@ -179,6 +180,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows_preflight.ps1
 
 ## 7. Windows 客户端一键接管（v2rayN）
 
+前置步骤：先从官方仓库 [github.com/2dust/v2rayN/releases](https://github.com/2dust/v2rayN/releases) 下载带内核的压缩包（Windows 推荐带 `With-Core` / `SelfContained` 的发布包），解压到如 `C:\Users\<你的用户名>\Tools\v2rayN`，并**先双击启动一次 `v2rayN.exe`** 让它初始化生成 `guiConfigs\guiNDB.db`（之后脚本会自动关闭进程树再写入）。
+
 部署完成后，在 WSL 内运行一条命令即可自动完成「导入节点 + 开启系统代理」，无需手动复制链接、按 Ctrl+V：
 
 ```bash
@@ -186,12 +189,12 @@ powershell -ExecutionPolicy Bypass -File scripts\windows_preflight.ps1
 ./scripts/setup_windows_client.sh --v2rayn-dir "/mnt/c/Users/<你的用户名>/Tools/v2rayN"
 
 # 或手动指定 vless 链接
-./scripts/setup_windows_client.sh --v2rayn-dir <路径> --uri 'vless://...'
+./scripts/setup_windows_client.sh --v2rayn-dir <路径> --uri 'vless://<UUID>@<IP>:443?...'
 ```
 
-脚本做的事：定位 v2rayN 的 `guiConfigs\guiNDB.db` 数据库 → 幂等写入节点（重复跑不会产生重复节点）→ 补丁式修改 `guiNConfig.json`（只改当前节点和系统代理开关，保留你的其他设置）→ 重启 v2rayN → 验证 10808 端口连通。
+脚本做的事：校验 `ProfileItem` 全部字段 → 用 SQLite 备份 API 备份 `guiConfigs\guiNDB.db` → 幂等写入节点（重复跑不会产生重复节点）→ 补丁式修改 `guiNConfig.json`（只改当前节点和系统代理开关，保留你的其他设置）→ 按进程树停止并重启 v2rayN → 自动读取 `guiNConfig.json` 的 `Inbound[0].LocalPort`（缺省 `10808`）验证连通性。
 
-> 手动导入备选：复制 `local/credentials.txt` 里的 `vless://...` 链接，在 v2rayN 主界面按 `Ctrl + V`。
+> 说明：本脚本默认读取 `./local/credentials.txt`，可用 `--local-dir` 切换目录，但**不支持 `--config`**。手动导入备选：复制 `local/credentials.txt` 里的 `vless://...` 链接，在 v2rayN 主界面按 `Ctrl + V`。
 
 ---
 

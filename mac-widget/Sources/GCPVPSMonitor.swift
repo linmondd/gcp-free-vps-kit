@@ -150,7 +150,7 @@ enum AppPaths {
         }
         return value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    private static func readKVFile(_ path: String) -> [String: String] {
+    static func readKVFile(_ path: String) -> [String: String] {
         guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [:] }
         var result: [String: String] = [:]
         for raw in content.components(separatedBy: .newlines) {
@@ -186,7 +186,11 @@ enum AppPaths {
     // The widget is launched by launchd, so it never sees the user's shell
     // proxy exports. Read PROXY_URL from config.env (same precedence as
     // scripts/common.sh) and inject it into every gcloud/ssh child process.
-    static var proxyEnvironment: [String: String] {
+    struct InvalidProxyURLError: LocalizedError {
+        let errorDescription: String? = "PROXY_URL 配置无效（需为 http(s):// 或 socks5(h):// 且不含空格或引号），请检查 config.env"
+    }
+
+    static func validatedProxyEnvironment() throws -> [String: String] {
         let fileValue = readKVFile(configFile)["PROXY_URL"] ?? ""
         let environment = ProcessInfo.processInfo.environment
         let primaryEnv = environment["PROXY_URL"]?
@@ -196,14 +200,18 @@ enum AppPaths {
         let envValue = primaryEnv.isEmpty ? fallbackEnv : primaryEnv
         let selected = (fileValue.isEmpty ? envValue : fileValue)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !selected.isEmpty,
-              selected.range(of: #"^(https?|socks5h?)://[^\s\"'\\]+$"#, options: .regularExpression) != nil
-        else { return [:] }
+        guard !selected.isEmpty else { return [:] }
+        guard selected.range(of: #"^(https?|socks5h?)://[^\s\"'\\]+$"#, options: .regularExpression) != nil
+        else { throw InvalidProxyURLError() }
         var env: [String: String] = [:]
         for key in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
             env[key] = selected
         }
         return env
+    }
+
+    static var proxyEnvironment: [String: String] {
+        (try? validatedProxyEnvironment()) ?? [:]
     }
 
     static var gcloudBin: String {
@@ -629,6 +637,14 @@ final class MonitorStore: ObservableObject {
             return
         }
 
+        let proxyEnv: [String: String]
+        do {
+            proxyEnv = try AppPaths.validatedProxyEnvironment()
+        } catch {
+            actionNotice = error.localizedDescription
+            return
+        }
+
         isOpeningPanel = true
         actionNotice = "正在准备 IAP 加密隧道打开 3X-UI 后台..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -643,7 +659,7 @@ final class MonitorStore: ObservableObject {
 
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = AppPaths.childPATH
-            AppPaths.proxyEnvironment.forEach { env[$0.key] = $0.value }
+            proxyEnv.forEach { env[$0.key] = $0.value }
             let errPipe = Pipe()
             let errTail = BoundedDataTail(limit: 8192)
             let child: ManagedChildProcess
@@ -769,6 +785,14 @@ final class MonitorStore: ObservableObject {
         let resp = alert.runModal()
         guard resp == .alertFirstButtonReturn else { return }
 
+        let proxyEnv: [String: String]
+        do {
+            proxyEnv = try AppPaths.validatedProxyEnvironment()
+        } catch {
+            actionNotice = error.localizedDescription
+            return
+        }
+
         isMutatingVM = true
         actionNotice = currentlyRunning ? "正在关机止损中..." : "正在启动服务器中..."
         let subcmd = currentlyRunning ? "stop" : "start"
@@ -779,7 +803,7 @@ final class MonitorStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = AppPaths.childPATH
-            AppPaths.proxyEnvironment.forEach { env[$0.key] = $0.value }
+            proxyEnv.forEach { env[$0.key] = $0.value }
             let errPipe = Pipe()
             let timedOutBox = LockedBox(false)
 
@@ -965,26 +989,8 @@ final class MonitorStore: ObservableObject {
         }
     }
 
-    private func readKVFile(_ path: String) -> [String: String] {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [:] }
-        var result: [String: String] = [:]
-        for raw in content.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            guard let separator = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
-            var value = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.count >= 2, let first = value.first, let last = value.last,
-               first == last, first == "\"" || first == "'" {
-                value = String(value.dropFirst().dropLast())
-            }
-            if !key.isEmpty { result[key] = value }
-        }
-        return result
-    }
-
     private func readCredentials() -> [String: String] {
-        readKVFile(AppPaths.credentialsFile)
+        AppPaths.readKVFile(AppPaths.credentialsFile)
     }
 
 

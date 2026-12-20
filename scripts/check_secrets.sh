@@ -16,45 +16,70 @@ if [ "${1:-}" = "--staged" ]; then
 fi
 
 # Documentation placeholders and template values that must NOT be flagged.
-ALLOW_RE='XXXXXX|<UUID>|<IP>|<PUBLIC_KEY>|<SHORT_ID>|<上述|<你的|<端口>|\$\{|\$\(|1\.2\.3\.4|uuid@|example\.(com|org)'
+# Keep this narrow: never whitelist broad domains, IPs, or shell expressions line-wide.
+ALLOW_RE='XXXXXX|<UUID>|<IP>|<PUBLIC_KEY>|<SHORT_ID>|<上述|<你的|<端口>|@<IP>'
 
 LIST_TMP="$(mktemp)"
 RULES_TMP="$(mktemp)"
 trap 'rm -f "$LIST_TMP" "$RULES_TMP"' EXIT
 
-# One rule per line: <label><TAB><extended regex>.
+# One rule per line: <label><TAB><flags (- or i)><TAB><extended regex>.
 # - Proxy links require an alphanumeric right after "://", so prose like
 #   "`vless://`、`ss://`" and templates like "vless://<UUID>" do not match.
 # - Billing account regex avoids \b so it also works with BSD grep.
 cat > "$RULES_TMP" <<'EOF'
-Private key	-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----
-Proxy share link	(vless|vmess|trojan|hysteria2|ss)://[A-Za-z0-9]
-GitHub token	(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}
-Google API key	AIza[0-9A-Za-z_-]{20,}
-AWS access key	AKIA[0-9A-Z]{16}
-Slack token	xox[baprs]-[A-Za-z0-9-]{10,}
-GCP billing account	(^|[^A-Z0-9])[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}([^A-Z0-9]|$)
-Hardcoded credential	(PANEL_PASS|API_TOKEN|REALITY_PRIVATE_KEY|PRIVATE_KEY|SECRET_TOKEN|PASSWORD)=["']?[A-Za-z0-9+/_.=-]{12,}
+Private key	-	-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----
+Proxy share link	i	(vless|vmess|trojan|hysteria2|hy2|tuic|ssr|ss)://[A-Za-z0-9]
+Authenticated proxy URL	i	(https?|socks5h?)://[^/@[:space:]]+:[^/@[:space:]]+@
+GitHub token	-	(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}
+Google API key	-	AIza[0-9A-Za-z_-]{20,}
+AWS access key	-	AKIA[0-9A-Z]{16}
+Slack token	-	xox[baprs]-[A-Za-z0-9-]{10,}
+GCP billing account	-	(^|[^A-Z0-9])[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}([^A-Z0-9]|$)
+Hardcoded credential	-	(PANEL_PASS|API_TOKEN|REALITY_PRIVATE_KEY|PRIVATE_KEY|SECRET_TOKEN|PASSWORD|panel_pass|api_token)["']?[[:space:]]*[:=][[:space:]]*["']?[^[:space:]"']{12,}
 EOF
 
 if [ "$#" -gt 0 ]; then
   printf '%s\n' "$@" > "$LIST_TMP"
-elif [ "$MODE" = "staged" ]; then
-  git diff --cached --name-only --diff-filter=ACMR > "$LIST_TMP"
 else
-  git ls-files > "$LIST_TMP"
+  REPO_ROOT="$(git rev-parse --show-toplevel)"
+  cd "$REPO_ROOT"
+  if [ "$MODE" = "staged" ]; then
+    git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR > "$LIST_TMP"
+  else
+    git -c core.quotepath=false ls-files > "$LIST_TMP"
+  fi
 fi
 
 FOUND=0
 while IFS= read -r file; do
   [ -n "$file" ] || continue
-  [ -f "$file" ] || continue
-  while IFS=$'\t' read -r label pattern; do
+  if [ "$MODE" = "staged" ]; then
+    git cat-file -e ":$file" 2>/dev/null || continue
+  else
+    [ -f "$file" ] || continue
+  fi
+  while IFS=$'\t' read -r label flags pattern; do
     [ -n "${label:-}" ] || continue
     [ -n "${pattern:-}" ] || continue
+    grep_opts="-nI -E"
+    if [ "$flags" = "i" ]; then
+      grep_opts="-nI -i -E"
+    fi
     # -e is required: patterns like "-----BEGIN ..." would otherwise be parsed
     # as grep options and silently never match.
-    hits="$(grep -nI -E -e "$pattern" "$file" 2>/dev/null | grep -v -E "$ALLOW_RE" || true)"
+    if [ "$MODE" = "staged" ]; then
+      # shellcheck disable=SC2086
+      hits="$(git show ":$file" 2>/dev/null | grep $grep_opts -e "$pattern" 2>/dev/null | grep -v -E "$ALLOW_RE" || true)"
+    else
+      # shellcheck disable=SC2086
+      hits="$(grep $grep_opts -e "$pattern" -- "$file" 2>/dev/null | grep -v -E "$ALLOW_RE" || true)"
+    fi
+    # Ignore shell variable expansions and unquoted env.* references ONLY on
+    # credential assignment lines so they never bypass proxy links or tokens.
+    if [ "$label" = "Hardcoded credential" ] && [ -n "$hits" ]; then
+      hits="$(printf '%s\n' "$hits" | grep -v -E '(PANEL_PASS|API_TOKEN|REALITY_PRIVATE_KEY|PRIVATE_KEY|SECRET_TOKEN|PASSWORD|panel_pass|api_token)["'\'']?[[:space:]]*[:=][[:space:]]*(["'\'']?\$([{(]|[A-Za-z_])|env\.[A-Z0-9_]+([,}]|[[:space:]]|$))' || true)"
+    fi
     if [ -n "$hits" ]; then
       FOUND=1
       printf '%s\n' "$hits" | while IFS= read -r hit; do

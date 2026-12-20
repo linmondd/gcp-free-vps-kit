@@ -63,14 +63,26 @@ PY
 # Quoted values end at the closing quote; anything after it is ignored.
 parse_config_value() {
   local value="$1"
+  local q rest inner tail trimmed_tail
   case "$value" in
-    \"*)
-      value="${value#\"}"
-      case "$value" in *\"*) value="${value%%\"*}" ;; esac
-      ;;
-    \'*)
-      value="${value#\'}"
-      case "$value" in *\'*) value="${value%%\'*}" ;; esac
+    \"*|\'*)
+      q="${value:0:1}"
+      rest="${value:1}"
+      case "$rest" in
+        *"$q"*)
+          inner="${rest%%"$q"*}"
+          tail="${rest#"$inner$q"}"
+          trimmed_tail="$(trim_config_value "$tail")"
+          if [ -z "$trimmed_tail" ] || [[ "$trimmed_tail" == \#* ]]; then
+            value="$inner"
+          elif [ "${#value}" -ge 2 ] && [ "${value: -1}" = "$q" ]; then
+            value="${value:1:${#value}-2}"
+          fi
+          ;;
+        *)
+          value="$rest"
+          ;;
+      esac
       ;;
     *)
       value="${value%%[[:space:]]#*}"
@@ -82,7 +94,7 @@ parse_config_value() {
 
 # Redact userinfo (user:password@) before logging a proxy URL.
 redact_proxy_url() {
-  printf '%s' "$1" | sed -E 's#(://)[^/@[:space:]]+@#\1***@#'
+  printf '%s' "$1" | sed -E 's#(://)[^/[:space:]]+@#\1***@#'
 }
 
 # Only http(s)/socks URLs without whitespace are accepted; anything else is
@@ -118,20 +130,20 @@ load_config_keys() {
 apply_gcloud_proxy() {
   local file="${1:-}"
   local proxy_url=""
-  local env_proxy="${PROXY_URL:-}"
+  local env_proxy
+  env_proxy="$(trim_config_value "${PROXY_URL:-}")"
   if [ -n "$file" ] && [ -f "$file" ]; then
     local file_proxy=""
-    PROXY_URL=""
+    local PROXY_URL=""
     load_config_keys "$file" PROXY_URL
     file_proxy="${PROXY_URL:-}"
-    unset PROXY_URL
     proxy_url="$file_proxy"
   fi
   if [ -z "$proxy_url" ]; then
     proxy_url="$env_proxy"
   fi
-  if [ -z "$proxy_url" ] && [ -n "${GCP_VPS_PROXY_URL:-}" ]; then
-    proxy_url="${GCP_VPS_PROXY_URL}"
+  if [ -z "$proxy_url" ]; then
+    proxy_url="$(trim_config_value "${GCP_VPS_PROXY_URL:-}")"
   fi
   [ -n "$proxy_url" ] || return 0
   if ! proxy_url_is_valid "$proxy_url"; then
