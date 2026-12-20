@@ -1,6 +1,6 @@
-# 🪟 国内 Windows 部署实战指南（WINDOWS_CHINA）
+# 🪟 Windows 部署实战指南（WINDOWS_CHINA）
 
-> 本指南是 [README](../README.md) Windows 章节的**国内网络加强版**。
+> 本指南是 [README](../README.md) Windows 章节的**网络受限环境加强版**。
 > 如果你在 Windows 上遇到下表中的任何情况，请按本文操作；一切正常则回到 README 主线即可。
 
 **什么时候需要这篇文档**
@@ -17,7 +17,7 @@
 
 | 资源 | 连通性 | 说明 |
 | :--- | :--- | :--- |
-| `dl.google.com` | ✅ 通常直连很快 | 谷歌国内 CDN 节点，gcloud 离线包走这里 |
+| `dl.google.com` | ✅ 通常直连很快 | 谷歌 CDN 节点，gcloud 离线包走这里 |
 | `cloud-images.ubuntu.com` | ✅ 通常直连很快（约 10MB/s） | Ubuntu WSL rootfs 官方源 |
 | `github.com` | ✅ 基本可用 | 速度因运营商而异 |
 | `packages.cloud.google.com`（gcloud apt 源） | ❌ 被阻断 | **不要走 apt 装 gcloud** |
@@ -47,7 +47,7 @@ dism.exe /online /enable-feature /featurename:VirtualMachinePlatform /all /nores
 wsl --set-default-version 2
 ```
 
-> 若提示"WSL 2 需要更新内核组件"：下载安装微软内核更新包（**此包走 Azure，国内较慢，可挂在别的网络下下载一次永久使用**）：
+> 若提示"WSL 2 需要更新内核组件"：下载安装微软内核更新包（**此包走 Azure，直连可能较慢，可挂在别的网络下下载一次永久使用**）：
 > `https://wslstorestorage.blob.core.windows.net/wslblob/wsl_update_x64.msi`
 
 ```powershell
@@ -157,7 +157,7 @@ gcloud 会打印链接并尝试拉起 Windows 浏览器；你在浏览器里完�
 
 ### 5.3 完全没有代理的冷启动
 
-首次登录 Google 必须有一次能访问 Google 的网络（境外漫游、境外网络或其他已可访问 Google 的线路均可，仅需登录那 2 分钟）。**普通国内手机热点和公司网络同样访问不了 Google**，不要把它们当成绕开封锁的办法。登录完成后服务器 SSH 管理走 IAP 隧道；但 `gcloud` 的 API 调用（含 `start-iap-tunnel` 前的鉴权）仍需 `PROXY_URL`。
+首次登录 Google 必须有一次能访问 Google 的网络（境外漫游、境外网络或其他已可访问 Google 的线路均可，仅需登录那 2 分钟）。**普通手机热点和公司网络同样访问不了 Google**，不要把它们当成绕开封锁的办法。登录完成后服务器 SSH 管理走 IAP 隧道；但 `gcloud` 的 API 调用（含 `start-iap-tunnel` 前的鉴权）仍需 `PROXY_URL`。
 
 ---
 

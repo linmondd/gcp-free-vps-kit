@@ -14,7 +14,7 @@
   <img alt="Zero Secrets in Repo" src="https://img.shields.io/badge/%E9%9A%90%E7%A7%81-%E9%9B%B6%E6%95%8F%E6%84%9F%E4%BF%A1%E6%81%AF%E5%85%A5%E5%BA%93-success?style=flat-square" />
 </p>
 
-[一句话了解](#-它到底是什么) · [🤖 让 AI 帮你装](#-让-ai-帮你装最省心方式) · [新手名词速查](#-新手名词速查) · [保姆级 4 步上手](#-保姆级-4-步上手) · [防反撸红线](#-防反撸红线速查) · [日常操作](#-日常最常用的-4-条命令) · [常见问题](#-小白最常问的-6-个问题) · [文档导航](#-延伸文档导航)
+[一句话了解](#-它到底是什么) · [🤖 让 AI 帮你装](#-让-ai-帮你装最省心方式) · [新手名词速查](#-新手名词速查) · [保姆级 4 步上手](#-保姆级-4-步上手) · [计费红线](#-计费与安全红线速查) · [日常操作](#-日常最常用的-4-条命令) · [常见问题](#-小白最常问的-6-个问题) · [文档导航](#-延伸文档导航)
 
 </div>
 
@@ -28,7 +28,7 @@
 
 - ✅ **不怕点错产生天价账单**：自动锁定免费机房、免费机型、免费硬盘和带 200G 免费流量的网络层，还内置 **两层网卡级保险丝**（190G 提醒、200G 自动掐断代理、下月自动恢复）。
 - ✅ **不用懂 Linux 服务器运维**：建机器、开加速、关危险端口、装代理面板、生成扫码图片，全部自动完成。
-- ✅ **不用担心泄露个人隐私**：仓库里 **没有任何个人账号、IP 或密码**；所有属于你自己的密钥、二维码和配置都会隔离放在本地已被 `.gitignore` 忽略的 `local/` 和 `config.env` 里，随时可以放心复制迁移或分享给朋友。
+- ✅ **不用担心泄露个人隐私**：仓库里 **没有任何个人账号、IP 或密码**；所有属于你自己的密钥、二维码和配置都会隔离放在本地已被 `.gitignore` 忽略的 `local/` 和 `config.env` 里。**仓库本身可以放心分享给朋友；但 `local/` 和 `config.env` 只能你自己备份**——里面有 SSH 私钥、面板密码、API Token、节点链接和二维码，不要分享或上传（敏感数据边界与泄露后的处理见 [SECURITY.md](SECURITY.md)）。
 
 > [!IMPORTANT]
 > **先说清楚费用，绝不画“绝对零元”的饼：**
@@ -50,8 +50,11 @@
 4. 运行 gcloud auth login 让我完成浏览器授权（WSL 下授权后自动回跳，不用复制授权码）
 5. 运行 ./deploy.sh 部署服务器（所有选项用默认推荐值即可）
 6. 部署完成后运行 ./scripts/setup_windows_client.sh 自动把节点导入 v2rayN 并开启系统代理
-7. 最后验证 Google/YouTube 连通性，把节点链接和二维码保存到 local/ 并向我汇报
+7. 最后验证 Google/YouTube 连通性，把节点链接和二维码保存到 local/。注意：节点链接、密码、二维码、私钥、公网 IP 都是我的私人凭据，只写入本地文件，不要贴进对话或上传到任何服务；向我汇报时只给结论和文件路径
 ````
+
+> [!TIP]
+> 如果你的 AI 助手会自动上传终端输出或截图，请先确认里面没有节点链接、二维码、公网 IP 或密码。完整打码清单见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -59,13 +62,13 @@
 
 ```mermaid
 flowchart LR
-    A["本地电脑 (macOS / Linux)<br/>运行 ./deploy.sh"] --> B["Google Cloud 云端<br/>锁死免费区 + STANDARD 层<br/>自动建好 e2-micro 机器"]
+    A["本地电脑 (macOS / Linux / Windows WSL<br/>或网页 Cloud Shell)<br/>运行 ./deploy.sh"] --> B["Google Cloud 云端<br/>锁死免费区 + STANDARD 层<br/>自动建好 e2-micro 机器"]
     B --> C["服务器内置两层保险丝<br/>190G 提醒 / 200G 自动停代理<br/>保留管理通道不断联"]
     B --> D["自动安装 3X-UI (VLESS-Reality)<br/>隐藏管理后台与订阅端口"]
     C --> E["本地 ./local/ 目录<br/>生成二维码与连接私钥"]
     D --> E
-    E --> F["手机 / Mac 小火箭 / 安卓 v2rayNG<br/>首页扫码即可连接"]
-    E --> G["可选：Mac 菜单栏小组件<br/>顶部常驻流量油表与一键体检"]
+    E --> F["手机 / Mac 小火箭 / 安卓 v2rayNG<br/>Windows v2rayN<br/>扫码或粘贴链接即可连接"]
+    E --> G["可选：Mac 菜单栏 / Windows 托盘油表<br/>常驻流量监控与一键体检"]
 ```
 
 ---
@@ -78,7 +81,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **GCP 结算账号** | 绑定在 Google Cloud 上的付款账户（类似水电费缴费卡） | 开通必须绑支持外币的卡完成实名；按本指南走不会乱扣费 |
 | **Always Free** | 谷歌给每个账号的“永久免费配额” | 仅限指定 3 个美国机房、`e2-micro`、`30GB pd-standard` 盘 |
-| **`STANDARD` 网络层** | 决定流量怎么走、怎么收费的“普通邮递”档位 | 每月整个结算账号共享前 `200 GiB` 免费；切勿误选 `PREMIUM`（对国内高达 `$0.20–$0.23/GiB` 且几乎无免费池） |
+| **`STANDARD` 网络层** | 决定流量怎么走、怎么收费的“普通邮递”档位 | 每月整个结算账号共享前 `200 GiB` 免费；切勿误选 `PREMIUM`（发往中国大陆高达 `$0.20–$0.23/GiB` 且几乎无免费池） |
 | **临时 IP vs 固定静态 IP** | 机器对外门牌号：临时 IP 每次关机再开会变，固定 IP 永久不变 | 临时 IP 关机即释放不收费；固定 IP 绑定在开机或关机机器上均按 `$0.005/小时` 计费，**只有解绑/删机后忘记释放**才按 `$0.01/小时` 双倍收费 |
 | **190G / 200G 熔断守护** | 装在服务器网卡上的“电表总闸” | `190 GiB` 记日志提醒；`200 GiB` 自动停代理并封住 `443` 端口，下个计费月（太平洋时间 1 号）自动合闸恢复 |
 | **IAP 加密通道** | 谷歌提供的安全“专属地下通道”，让你不用把 SSH 22 端口暴露到公网 | 就算代理到了 200G 被断开，你依然可以靠它连上服务器查状态、开后台 |
@@ -130,7 +133,7 @@ gcloud auth login
    powershell -ExecutionPolicy Bypass -File gcp-free-vps-kit\scripts\windows_preflight.ps1
    ```
 
-   体检会检查：安全软件是否拦截 WSL2（腾讯电脑管家/360/火绒是已知元凶，提前知道可**省一次重启**）、Google 域名是否可达（不可达需先备代理，之后在 `config.env` 配 `PROXY_URL`）。详细排障对照见 **[docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md)**（含 WSL1 兜底、离线包装 gcloud、极速装 Ubuntu 等国内专线方案）。
+   体检会检查：安全软件是否拦截 WSL2（腾讯电脑管家/360/火绒是已知元凶，提前知道可**省一次重启**）、Google 域名是否可达（不可达需先备代理，之后在 `config.env` 配 `PROXY_URL`）。详细排障对照见 **[docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md)**（含 WSL1 兜底、离线包装 gcloud、极速装 Ubuntu 等网络受限环境的专项方案）。
    - 按体检结果装 WSL2；若被安全软件拦截就用 **WSL1**（本工具包全功能兼容），安装命令见 [docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md) 第 2 节。
    - 用 `apt` 安装 `jq`、`qrencode`、`openssh-client`、`curl`、`python3`、`openssl`，再装 `google-cloud-cli`（apt 源被墙时改用 dl.google.com 离线包，见第 4 节）。
    - 登录账号时若无法自动弹出浏览器，请改用：`gcloud auth login --no-launch-browser`（复制终端链接到 Windows 浏览器点确认，再把授权码贴回终端）。
@@ -219,7 +222,7 @@ bash mac-widget/build.sh
 
 ---
 
-## 🛡️ 防反撸红线速查
+## 🛡️ 计费与安全红线速查
 
 只要守住下面这 **7 条线**（前 6 条是计费红线，第 7 条是安全规则），就不会莫名其妙被扣大钱：
 
@@ -232,6 +235,15 @@ bash mac-widget/build.sh
 | 5 | **流量上限** | 单机网卡级 **`190G` 预警 → `200G` 断代理** | `STANDARD` 每月每结算账号跨全区域共享前 `200 GiB` 免费；超额后统一 `$0.085/GiB` |
 | 6 | **公网 IPv4** | 默认临时 IP（可选 `static` 固定 IP） | 官方免费仅 `1 小时/月`。临时 IP 仅运行时按 `$0.005/小时` 计费（停机即释放）；静态 IP 绑定运行中或关机实例均按 **in-use `$0.005/小时`**（满月约 `$3.65–$3.72/月`）；**解绑或删机未释放**则按 **unused `$0.01/小时`**（约 `$7.30/月`）双倍收费 |
 | 7 | **安全规则** | 面板锁 `127.0.0.1`、关 `2096` 订阅端口；新建项目自动删 `default-allow-ssh` / `default-allow-rdp` | 面板暴露公网易被爆破；已有项目会跳过删除默认规则，请务必自行检查防火墙 |
+
+### 💳 费用与赠金抵扣原理（为什么可以接近 0 元）
+
+这套方案的钱是这样算的，别看漏了第 3 步：
+
+1. **Google Cloud 免费额度负责"大头"**：`e2-micro` 算力、`30GB` 标准盘、每月前 `200 GiB` `STANDARD` 出站流量。只要守住上面第 1～5 条，这三项就不会产生费用。
+2. **公网 IPv4 是唯一通常要付钱的部分**：按 `$0.005/小时` 计，满月约 `$3.65–$3.72/月`（对应上面第 6 条）。
+3. **用 Google AI Pro 会员每月的 `$10` 开发者赠金来覆盖这笔 IPv4 费用**：在会员有效期内加入 **Google Developer Program** 并把权益关联到你的 GCP 结算账号后，Google 每月发放 `$10` Google Cloud 赠金；出账时先扣赠金再扣现金，IPv4 这部分抵扣后实付可降到 **`$0`**。每笔赠金自发放起 **1 年内有效**（以 Billing → Credits 页面为准），用不完可以留到后面月份继续抵。
+4. **没有赠金、或以后停续会员**：只是不再新发赠金，存量赠金仍按各自有效期抵扣；全部用完后，唯一现金支出依然是那笔 IPv4（约 `$3.65–$3.72/月`），**机器不会因此停机**。
 
 > [!TIP]
 > 小组件里的 **「计费红线体检」** 检查的是上面第 **1～6** 项（免费区、机型、是否抢占、磁盘类型/容量、快照、网络层级与静态 IP）；**不检查**防火墙规则、`127.0.0.1` 绑定或 `2096` 端口暴露，第 7 项安全控制由 `deploy.sh` / `install_3xui.sh` 负责实施。
@@ -309,7 +321,7 @@ gcp-free-vps-kit/
 ├── win-widget/                   # Windows 托盘流量油表（免 SDK 编译，见 win-widget/README.md）
 └── docs/
     ├── CLIENT_IMPORT.md          # Mac / iOS 小火箭防踩坑指南 & 安卓 v2rayNG 导入
-    ├── WINDOWS_CHINA.md          # 国内 Windows 专线：WSL1 兜底/离线包/代理/v2rayN
+    ├── WINDOWS_CHINA.md          # Windows 专项排障：WSL1 兜底/离线包/代理/v2rayN
     ├── BILLING_AND_REDLINES.md   # 计费规则、会员停续影响、账单核对与台湾机房对比
     └── SECURITY_NOTES.md         # 端口收敛、IAP 隧道与流量守护安全设计说明
 ```
@@ -353,9 +365,10 @@ cp config.env.example config.env
 | 文档 | 里面讲什么 | 什么时候看 |
 | :--- | :--- | :--- |
 | [docs/CLIENT_IMPORT.md](docs/CLIENT_IMPORT.md) | Mac / iOS 小火箭防踩坑指南 & 安卓 v2rayNG 导入 | 扫码报错、导入失败时 |
-| [docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md) | 国内 Windows 专线：WSL1 兜底、极速装 WSL/gcloud、代理配置、v2rayN 一键接管 | 在 Windows（尤其国内网络）上部署或排障时 |
+| [docs/WINDOWS_CHINA.md](docs/WINDOWS_CHINA.md) | Windows 专项排障：WSL1 兜底、极速装 WSL/gcloud、代理配置、v2rayN 一键接管 | 在 Windows（尤其网络受限环境）上部署或排障时 |
 | [docs/BILLING_AND_REDLINES.md](docs/BILLING_AND_REDLINES.md) | 详细计费规则、停续会员影响、24h/48h 账单核对与美西 vs 台湾对比 | 想彻底算清账或考虑换台湾机房时 |
 | [docs/SECURITY_NOTES.md](docs/SECURITY_NOTES.md) | 最小公网暴露面、IAP 加密隧道与网卡级 Fail-Closed 守护原理 | 想审计安全边界或二次改造时 |
+| [SECURITY.md](SECURITY.md) | 敏感数据边界、截图打码清单、提交前/CI 防泄密、泄露后轮换步骤 | 分享仓库、求助或疑似泄露时 |
 | [mac-widget/README.md](mac-widget/README.md) | macOS 菜单栏小组件功能、编译、通知授权与卸载方法 | 打算安装或卸载 Mac 油表小组件时 |
 | [win-widget/README.md](win-widget/README.md) | Windows 托盘油表：流量进度图标、出口均速、费用预估、预警/熔断弹窗 | Windows 用户想要常驻流量监控时 |
 

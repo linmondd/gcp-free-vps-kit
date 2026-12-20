@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Pre-commit hook for gcp-free-vps-kit.
+# Enable once per clone (repo-local, does not touch global git config):
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+if [ -x "$ROOT/scripts/check_secrets.sh" ]; then
+  exec "$ROOT/scripts/check_secrets.sh" --staged
+fi
+exit 0

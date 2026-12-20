@@ -43,4 +43,4 @@ rm -rf ~/Applications/GCPVPSMonitor.app
 defaults delete com.gcpfreevps.monitor 2>/dev/null || true
 ```
 
-脚本不会自动删除历史采集缓存 `mac-widget/cache/`；确认不再需要后可由你手动清理。
+脚本不会自动删除历史采集缓存 `mac-widget/cache/`；确认不再需要后可由你手动清理。缓存里的 `latest_status.json` 含 GCP 项目 ID、公网 IP 与费用估算，属本机隐私，不要打包分享（见 [SECURITY.md](../SECURITY.md)）。

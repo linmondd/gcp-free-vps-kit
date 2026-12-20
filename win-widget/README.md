@@ -61,11 +61,11 @@ powershell -ExecutionPolicy Bypass -File win-widget\build.ps1
 powershell -ExecutionPolicy Bypass -File win-widget\build.ps1 -Uninstall
 ```
 
-移除程序、开机自启项；`settings.json` 与 `last*.json` 缓存默认保留，可手动删除。
+移除程序、开机自启项；`settings.json` 与 `last*.json` 缓存默认保留，可手动删除。注意这些缓存含 GCP 项目 ID、公网 IP 与费用估算，属本机隐私，不要打包分享（见 [SECURITY.md](../SECURITY.md)）。
 
 ## 前提条件
 
 1. 已完成仓库部署，WSL 里 `gcloud auth login` 有效，`config.env` 与
    `local/ssh_config` 存在（非部署机可先按 README「日常操作」补齐）。
-2. `config.env` 配好 `PROXY_URL`（国内网络必需）。
+2. `config.env` 配好 `PROXY_URL`（网络受限时必需）。
 3. 服务器处于 RUNNING（关机时图标显示灰色 ! 属正常）。

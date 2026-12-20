@@ -1,4 +1,7 @@
-# Runtime configs, secrets, keys, QR images
+# Runtime configs, secrets, keys, QR images.
+# Rule of thumb: ANY file containing real node links, keys, passwords, QR codes
+# or billing IDs belongs in local/ (ignored below) — never in tracked files.
+# See SECURITY.md for the full sensitive-data boundary.
 config.env
 config.env.*
 *.env
@@ -19,6 +22,9 @@ id_rsa*
 *.bak
 *.tmp
 *.tmp.*
+# Client exports / provisioning profiles may embed node credentials.
+*.ovpn
+*.mobileconfig
 
 # macOS Widget build artifacts & runtime cache
 mac-widget/cache/
