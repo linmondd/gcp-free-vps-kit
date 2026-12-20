@@ -40,6 +40,17 @@ namespace GcpVpsWidget
         public double? free_pool_gib;
         public double? days_until_utc_reset;
         public double? est_total_gross_usd;
+        public string billing_source;
+        public string billing_currency;
+        public double? billing_gross_cost;
+        public double? billing_free_tier_credit;
+        public double? billing_promotion_credit;
+        public double? billing_net_cost;
+        public object calibration_active;
+        public string calibration_cutoff_date;
+        public double? calibrated_pool_used_gib;
+        public double? exempt_hit_gib;
+        public double? shared_extra_gib;
         public object warned;
         public object tripped;
         public object guard_active;
@@ -123,16 +134,16 @@ namespace GcpVpsWidget
                 ContextMenuStrip = _menu,
                 Text = "GCP VPS 监控：正在首次拉取..."
             };
-            _notify.DoubleClick += (s, e) => { Poll(); ShowSummaryBalloon(); };
+            _notify.DoubleClick += (s, e) => { Poll(true); ShowSummaryBalloon(); };
             UpdateIcon(null, State.Idle);
 
             _timer = new System.Windows.Forms.Timer { Interval = _settings.pollSeconds * 1000 };
-            _timer.Tick += (s, e) => Poll();
+            _timer.Tick += (s, e) => Poll(false);
             _timer.Start();
 
             // First poll shortly after startup so the tray shows data quickly.
             _startupTimer = new System.Windows.Forms.Timer { Interval = 3000 };
-            _startupTimer.Tick += (s, e) => { _startupTimer.Stop(); Poll(); };
+            _startupTimer.Tick += (s, e) => { _startupTimer.Stop(); Poll(false); };
             _startupTimer.Start();
         }
 
@@ -212,7 +223,7 @@ namespace GcpVpsWidget
             var menu = new ContextMenuStrip();
 
             var refresh = new ToolStripMenuItem("立即刷新");
-            refresh.Click += (s, e) => Poll();
+            refresh.Click += (s, e) => Poll(true);
 
             var autostart = new ToolStripMenuItem("开机自启") { Checked = IsAutoStart() };
             autostart.Click += (s, e) =>
@@ -282,7 +293,7 @@ namespace GcpVpsWidget
         }
 
         // ---------------------------------------------------------------- data
-        private void Poll()
+        private void Poll(bool manual)
         {
             if (_disposing || _polling) return;
             _polling = true;
@@ -290,7 +301,7 @@ namespace GcpVpsWidget
             {
                 try
                 {
-                    PollBody();
+                    PollBody(manual);
                 }
                 catch (Exception ex)
                 {
@@ -305,7 +316,7 @@ namespace GcpVpsWidget
             });
         }
 
-        private void PollBody()
+        private void PollBody(bool manual)
         {
             if (_disposing) return;
             Heartbeat("start");
@@ -318,11 +329,12 @@ namespace GcpVpsWidget
                     throw new Exception(_configError);
                 }
                 var scriptPath = _settings.repo.TrimEnd('/') + "/win-widget/scripts/collect.sh";
+                var extraArgs = manual ? " --sync-billing" : "";
                 var psi = new ProcessStartInfo
                 {
                     FileName = "wsl.exe",
-                    Arguments = string.Format("-d {0} -e bash {1} {2}",
-                        QuoteArg(_settings.distro), QuoteArg(scriptPath), QuoteArg(_settings.repo)),
+                    Arguments = string.Format("-d {0} -e bash {1} {2}{3}",
+                        QuoteArg(_settings.distro), QuoteArg(scriptPath), QuoteArg(_settings.repo), extraArgs),
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -473,11 +485,12 @@ namespace GcpVpsWidget
 
             double lim = data.limit_gib.GetValueOrDefault(200.0);
             if (lim <= 0) lim = 200.0;
-            double? pct = data.used_gib.HasValue ? (double?)(data.used_gib.Value / lim * 100.0) : null;
+            double? displayUsed = DisplayUsedGib(data);
+            double? pct = displayUsed.HasValue ? (double?)(displayUsed.Value / lim * 100.0) : null;
 
             var state = State.Ok;
             bool vmRunning = string.Equals(data.vm_status, "RUNNING", StringComparison.OrdinalIgnoreCase);
-            if (!vmRunning || !data.used_gib.HasValue)
+            if (!vmRunning || !displayUsed.HasValue)
             {
                 state = State.Error;
             }
@@ -581,15 +594,19 @@ namespace GcpVpsWidget
             var sb = new StringBuilder();
             sb.Append("☁ ");
             if (state == State.Error && !string.IsNullOrEmpty(_lastError)) { sb.Append("获取失败: ").Append(Truncate(_lastError, 30)); return sb.ToString(); }
-            if (_last != null && _last.used_gib.HasValue)
+            if (_last != null && DisplayUsedGib(_last).HasValue)
             {
                 double lim = _last.limit_gib.GetValueOrDefault(200.0);
                 if (lim <= 0) lim = 200.0;
-                sb.Append(F1(_last.used_gib)).Append("/").Append(lim.ToString("0")).Append("G(").Append(F1(pct)).Append("%)");
+                sb.Append(F1(DisplayUsedGib(_last))).Append("/").Append(lim.ToString("0")).Append("G(").Append(F1(pct)).Append("%)");
             }
             else sb.Append("暂无流量数据");
             if (_avgRateBps.HasValue) sb.Append(" 均速").Append(FmtRate(_avgRateBps.Value));
-            if (_last != null && _last.est_total_gross_usd.HasValue) sb.Append(" $").Append(_last.est_total_gross_usd.Value.ToString("0.00"));
+            if (_last != null && string.Equals(_last.billing_source, "bigquery", StringComparison.OrdinalIgnoreCase) && _last.billing_net_cost.HasValue)
+            {
+                sb.Append(" 净").Append(FmtMoney(_last.billing_net_cost.Value, _last.billing_currency));
+            }
+            else if (_last != null && _last.est_total_gross_usd.HasValue) sb.Append(" $").Append(_last.est_total_gross_usd.Value.ToString("0.00"));
             if (state == State.Error && _last != null && !string.Equals(_last.vm_status, "RUNNING", StringComparison.OrdinalIgnoreCase))
                 sb.Append(" ").Append(string.IsNullOrEmpty(_last.vm_status) ? "异常" : _last.vm_status);
             else
@@ -609,10 +626,19 @@ namespace GcpVpsWidget
             }
             else if (_last != null)
             {
-                body.Append("已用 ").Append(F1(_last.used_gib)).Append(" / ").Append(F0(_last.limit_gib)).Append(" GiB");
+                double? dispUsed = DisplayUsedGib(_last);
+                body.Append("已用 ").Append(F1(dispUsed)).Append(" / ").Append(F0(_last.limit_gib)).Append(" GiB");
+                if (Truthy(_last.calibration_active) && _last.exempt_hit_gib.HasValue)
+                {
+                    body.Append("（免占 ").Append(F1(_last.exempt_hit_gib)).Append(" GiB，网卡 ").Append(F1(_last.used_gib)).Append(" GiB）");
+                }
                 if (_last.days_until_utc_reset.HasValue) body.Append("，重置还剩 ").Append(_last.days_until_utc_reset.Value.ToString("0.0")).Append(" 天");
                 if (_avgRateBps.HasValue) body.Append("\n出口均速 ").Append(FmtRate(_avgRateBps.Value));
-                if (_last.est_total_gross_usd.HasValue) body.Append("\n本月毛费用预估 $").Append(_last.est_total_gross_usd.Value.ToString("0.00"));
+                if (string.Equals(_last.billing_source, "bigquery", StringComparison.OrdinalIgnoreCase) && _last.billing_net_cost.HasValue)
+                {
+                    body.Append("\n真实账单净付 ").Append(FmtMoney(_last.billing_net_cost.Value, _last.billing_currency));
+                }
+                else if (_last.est_total_gross_usd.HasValue) body.Append("\n本月毛费用预估 $").Append(_last.est_total_gross_usd.Value.ToString("0.00"));
                 body.Append("\n红线体检：").Append(Truthy(_last.health_ok) ? "通过" : "有告警");
                 if (_last.alerts != null && _last.alerts.Length > 0)
                     body.Append("\n").Append(string.Join("\n", Array.ConvertAll(_last.alerts, o => "· " + o)));
@@ -689,6 +715,22 @@ namespace GcpVpsWidget
         }
 
         // ------------------------------------------------------------- helpers
+        private static double? DisplayUsedGib(StatusData d)
+        {
+            if (d == null) return null;
+            if (Truthy(d.calibration_active) && d.calibrated_pool_used_gib.HasValue)
+                return d.calibrated_pool_used_gib;
+            return d.used_gib;
+        }
+
+        private static string FmtMoney(double amount, string currency)
+        {
+            string cur = string.IsNullOrEmpty(currency) ? "USD" : currency.ToUpperInvariant();
+            if (cur == "JPY") return "¥" + amount.ToString("0");
+            if (cur == "USD") return "$" + amount.ToString("0.00");
+            return amount.ToString("0.00") + " " + cur;
+        }
+
         private static string F1(double? v) { return v.HasValue ? v.Value.ToString("0.0") : "--"; }
         private static string F0(double? v) { return v.HasValue ? v.Value.ToString("0") : "--"; }
 

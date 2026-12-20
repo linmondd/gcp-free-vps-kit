@@ -176,7 +176,13 @@ WARN_GIB="${WARN_GIB:-190}"
 LIMIT_GIB="${LIMIT_GIB:-200}"
 BUDGET_AMOUNT="${BUDGET_AMOUNT:-10}"
 BUDGET_CURRENCY="${BUDGET_CURRENCY:-USD}"
+NET_BUDGET_AMOUNT="${NET_BUDGET_AMOUNT:-}"
 CREDIT_NOTE="${CREDIT_NOTE:-Always Free + 可选月度赠金}"
+BILLING_BQ_DATASET="${BILLING_BQ_DATASET:-}"
+BILLING_BQ_TABLE="${BILLING_BQ_TABLE:-}"
+BILLING_SYNC_INTERVAL_MINUTES="${BILLING_SYNC_INTERVAL_MINUTES:-60}"
+GUARD_CALIBRATION_MODE="${GUARD_CALIBRATION_MODE:-display}"
+GUARD_CALIBRATION_MAX_EXEMPT_RATIO="${GUARD_CALIBRATION_MAX_EXEMPT_RATIO:-0.15}"
 
 trim_whitespace() {
   local value="$1"
@@ -235,7 +241,7 @@ load_env_file() {
     # Empty config values must not erase defaults or explicit environment values.
     [ -z "$v" ] && continue
     case "$k" in
-      GCP_PROJECT_ID|GCP_BILLING_ACCOUNT_ID|GCP_REGION|GCP_ZONE|VM_NAME|SSH_USER|STATIC_IP_MODE|REALITY_SNI|NODE_REMARK|PANEL_PORT|WARN_GIB|LIMIT_GIB|BUDGET_AMOUNT|BUDGET_CURRENCY|CREDIT_NOTE|PROXY_URL)
+      GCP_PROJECT_ID|GCP_BILLING_ACCOUNT_ID|GCP_REGION|GCP_ZONE|VM_NAME|SSH_USER|STATIC_IP_MODE|REALITY_SNI|NODE_REMARK|PANEL_PORT|WARN_GIB|LIMIT_GIB|BUDGET_AMOUNT|BUDGET_CURRENCY|NET_BUDGET_AMOUNT|CREDIT_NOTE|BILLING_BQ_DATASET|BILLING_BQ_TABLE|BILLING_SYNC_INTERVAL_MINUTES|GUARD_CALIBRATION_MODE|GUARD_CALIBRATION_MAX_EXEMPT_RATIO|PROXY_URL)
         printf -v "$k" '%s' "$v"
         ;;
     esac
@@ -395,6 +401,40 @@ case "$STATIC_IP_MODE" in
   ephemeral|static) ;;
   *) echo "ERROR: STATIC_IP_MODE must be 'ephemeral' or 'static'." >&2; exit 1 ;;
 esac
+if [ -n "$NET_BUDGET_AMOUNT" ] && ! [[ "$NET_BUDGET_AMOUNT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: NET_BUDGET_AMOUNT '$NET_BUDGET_AMOUNT' must be a positive integer." >&2
+  exit 1
+fi
+if [ -n "$BILLING_BQ_DATASET" ] && { ! [[ "$BILLING_BQ_DATASET" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || [ "${#BILLING_BQ_DATASET}" -gt 1024 ]; }; then
+  echo "ERROR: invalid BILLING_BQ_DATASET '$BILLING_BQ_DATASET'." >&2
+  exit 1
+fi
+if [ -n "$BILLING_BQ_TABLE" ] && ! [[ "$BILLING_BQ_TABLE" =~ ^[a-z][-a-z0-9]{4,29}\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+  echo "ERROR: invalid BILLING_BQ_TABLE '$BILLING_BQ_TABLE' (expected project.dataset.table)." >&2
+  exit 1
+fi
+if ! [[ "$BILLING_SYNC_INTERVAL_MINUTES" =~ ^[1-9][0-9]*$ ]] || [ "$BILLING_SYNC_INTERVAL_MINUTES" -lt 5 ] || [ "$BILLING_SYNC_INTERVAL_MINUTES" -gt 1440 ]; then
+  echo "ERROR: BILLING_SYNC_INTERVAL_MINUTES must be an integer between 5 and 1440." >&2
+  exit 1
+fi
+case "$GUARD_CALIBRATION_MODE" in
+  display|daily_writeback) ;;
+  *) echo "ERROR: GUARD_CALIBRATION_MODE must be 'display' or 'daily_writeback'." >&2; exit 1 ;;
+esac
+if ! python3 - "$GUARD_CALIBRATION_MAX_EXEMPT_RATIO" <<'PY'
+import math
+import sys
+try:
+    v = float(sys.argv[1])
+except ValueError:
+    raise SystemExit(1)
+if not math.isfinite(v) or v < 0.0 or v > 0.25:
+    raise SystemExit(1)
+PY
+then
+  echo "ERROR: GUARD_CALIBRATION_MAX_EXEMPT_RATIO must be a number between 0 and 0.25." >&2
+  exit 1
+fi
 
 WARN_BYTES=$((WARN_GIB * 1073741824))
 LIMIT_BYTES=$((LIMIT_GIB * 1073741824))
@@ -418,7 +458,13 @@ WARN_GIB="${WARN_GIB}"
 LIMIT_GIB="${LIMIT_GIB}"
 BUDGET_AMOUNT="${BUDGET_AMOUNT}"
 BUDGET_CURRENCY="${BUDGET_CURRENCY}"
+NET_BUDGET_AMOUNT="${NET_BUDGET_AMOUNT}"
 CREDIT_NOTE="${CREDIT_NOTE}"
+BILLING_BQ_DATASET="${BILLING_BQ_DATASET}"
+BILLING_BQ_TABLE="${BILLING_BQ_TABLE}"
+BILLING_SYNC_INTERVAL_MINUTES="${BILLING_SYNC_INTERVAL_MINUTES}"
+GUARD_CALIBRATION_MODE="${GUARD_CALIBRATION_MODE}"
+GUARD_CALIBRATION_MAX_EXEMPT_RATIO="${GUARD_CALIBRATION_MAX_EXEMPT_RATIO}"
 PROXY_URL="${PROXY_URL:-}"
 EOF
 chmod 600 "$CFG_TMP"
@@ -773,7 +819,7 @@ scp "${SCP_OPTS[@]}" \
   "gcp-free-vps:${REMOTE_DIR}/"
 scp "${SCP_OPTS[@]}" -r "${REPO_DIR}/vps/systemd" "gcp-free-vps:${REMOTE_DIR}/systemd"
 
-ssh "${SSH_OPTS[@]}" gcp-free-vps "sudo env SSH_USER='${SSH_USER}' WARN_BYTES='${WARN_BYTES}' LIMIT_BYTES='${LIMIT_BYTES}' REMOTE_DIR='${REMOTE_DIR}' bash -s" <<'REMOTE_GUARD'
+ssh "${SSH_OPTS[@]}" gcp-free-vps "sudo env SSH_USER='${SSH_USER}' WARN_BYTES='${WARN_BYTES}' LIMIT_BYTES='${LIMIT_BYTES}' CALIBRATION_MODE='${GUARD_CALIBRATION_MODE}' CALIBRATION_MAX_EXEMPT_RATIO='${GUARD_CALIBRATION_MAX_EXEMPT_RATIO}' REMOTE_DIR='${REMOTE_DIR}' bash -s" <<'REMOTE_GUARD'
 set -euo pipefail
 trap 'rm -rf "$REMOTE_DIR"' EXIT
 
@@ -786,9 +832,13 @@ WARN_BYTES=${WARN_BYTES}
 LIMIT_BYTES=${LIMIT_BYTES}
 STATE_FILE="/var/lib/gcp-egress-guard/state"
 SENTINEL_FILE="/var/lib/gcp-egress-guard/initialized"
+DAILY_CHECKPOINTS_FILE="/var/lib/gcp-egress-guard/daily_checkpoints"
+CALIBRATION_FILE="/var/lib/gcp-egress-guard/calibration"
 LOCK_FILE="/run/gcp-egress-guard.lock"
 UNLOCK_FLAG="/etc/gcp-egress-guard.unlock"
 BILLING_TZ="PST8PDT,M3.2.0,M11.1.0"
+CALIBRATION_MODE="${CALIBRATION_MODE}"
+CALIBRATION_MAX_EXEMPT_RATIO="${CALIBRATION_MAX_EXEMPT_RATIO}"
 CONF
 chown root:root /etc/gcp-egress-guard.conf
 chmod 644 /etc/gcp-egress-guard.conf

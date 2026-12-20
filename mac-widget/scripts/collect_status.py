@@ -182,7 +182,135 @@ def load_settings(config_path: Optional[Path] = None) -> dict[str, str]:
         "credit_note": setting("CREDIT_NOTE", "若账户有月度赠金可抵扣"),
         "warn_gib_cfg": setting("WARN_GIB", "190"),
         "limit_gib_cfg": setting("LIMIT_GIB", "200"),
+        "billing_bq_dataset": setting("BILLING_BQ_DATASET"),
+        "billing_bq_table": setting("BILLING_BQ_TABLE"),
+        "billing_sync_interval_minutes": setting("BILLING_SYNC_INTERVAL_MINUTES", "60"),
+        "guard_calibration_mode": setting("GUARD_CALIBRATION_MODE", "display"),
+        "guard_calibration_max_exempt_ratio": setting("GUARD_CALIBRATION_MAX_EXEMPT_RATIO", "0.15"),
     }
+
+
+def load_billing_module():
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import billing_bq  # type: ignore
+    return billing_bq
+
+
+def parse_checkpoints_text(lines: list[str]) -> tuple[str, dict[str, tuple[int, Optional[int]]]]:
+    cp_month = ""
+    checkpoints: dict[str, tuple[int, Optional[int]]] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "MONTH_PT":
+            cp_month = v
+        elif re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])", k):
+            parts = v.split(":", 1)
+            if parts[0].isdigit():
+                used_val = int(parts[0])
+                ep_val = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                checkpoints[k] = (used_val, ep_val)
+    return cp_month, checkpoints
+
+
+def parse_calibration_text(lines: list[str]) -> Optional[dict]:
+    data: dict[str, str] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        data[k.strip()] = v.strip()
+    if not data:
+        return None
+    if not all(k in data for k in ("MONTH_PT", "CUTOFF_DATE_PT", "CHECKPOINT_USED_BYTES", "EXEMPT_BYTES", "SHARED_EXTRA_BYTES")):
+        return None
+    if any(not data[k].isdigit() for k in ("CHECKPOINT_USED_BYTES", "EXEMPT_BYTES", "SHARED_EXTRA_BYTES")):
+        return None
+    return {
+        "month_pt": data["MONTH_PT"],
+        "cutoff_date_pt": data["CUTOFF_DATE_PT"],
+        "checkpoint_used_bytes": int(data["CHECKPOINT_USED_BYTES"]),
+        "exempt_bytes": int(data["EXEMPT_BYTES"]),
+        "shared_extra_bytes": int(data["SHARED_EXTRA_BYTES"]),
+        "updated_at": data.get("UPDATED_AT", ""),
+    }
+
+
+def write_vps_calibration(
+    month_pt: str,
+    cutoff_date_pt: str,
+    checkpoint_used_bytes: int,
+    exempt_bytes: int,
+    shared_extra_bytes: int,
+    updated_at: str,
+) -> tuple[bool, str]:
+    if not SSH_CONFIG.exists():
+        return False, "ssh_config missing"
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month_pt):
+        return False, "invalid month_pt"
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])", cutoff_date_pt):
+        return False, "invalid cutoff_date_pt"
+    payload = (
+        f"MONTH_PT={month_pt}\n"
+        f"CUTOFF_DATE_PT={cutoff_date_pt}\n"
+        f"CHECKPOINT_USED_BYTES={int(checkpoint_used_bytes)}\n"
+        f"EXEMPT_BYTES={int(exempt_bytes)}\n"
+        f"SHARED_EXTRA_BYTES={int(shared_extra_bytes)}\n"
+        f"UPDATED_AT={re.sub(r'[^0-9A-Za-z:+T._-]', '', updated_at)}\n"
+    )
+    remote_cmd = (
+        "set -euo pipefail; "
+        "TARGET=/var/lib/gcp-egress-guard/calibration; "
+        "TMP=$(sudo mktemp /var/lib/gcp-egress-guard/.calibration.tmp.XXXXXX); "
+        "trap 'sudo rm -f \"$TMP\"' EXIT; "
+        "sudo tee \"$TMP\" >/dev/null; "
+        "sudo chown root:root \"$TMP\"; "
+        "sudo chmod 644 \"$TMP\"; "
+        "sudo sync \"$TMP\" 2>/dev/null || true; "
+        "sudo mv -f \"$TMP\" \"$TARGET\"; "
+        "trap - EXIT"
+    )
+    rc, _, err = run_cmd([
+        "/usr/bin/ssh", "-F", str(SSH_CONFIG),
+        "-o", "ConnectTimeout=18",
+        "-o", "BatchMode=yes",
+        SSH_HOST, remote_cmd,
+    ], timeout=25, stdin_text=payload)
+    if rc != 0:
+        return False, err or f"ssh exited {rc}"
+    return True, ""
+
+
+def read_billing_cache(cache_path: Path) -> Optional[dict]:
+    if not cache_path.exists():
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def billing_cache_is_fresh(cached: Optional[dict], table_fqn: str, month_pt: str, ttl_minutes: int, now_utc: datetime) -> bool:
+    if not cached:
+        return False
+    if cached.get("table") != table_fqn or cached.get("month_pt") != month_pt:
+        return False
+    status = cached.get("status")
+    synced_raw = cached.get("synced_at") or ""
+    synced_dt = parse_rfc3339(synced_raw, [])
+    if not synced_dt:
+        return False
+    max_age_sec = ttl_minutes * 60 if status == "ok" else min(ttl_minutes, 15) * 60
+    age_sec = (now_utc - synced_dt.astimezone(timezone.utc)).total_seconds()
+    return 0 <= age_sec < max_age_sec
 
 
 def parse_rfc3339(value: str, errors: Optional[list] = None) -> Optional[datetime]:
@@ -230,7 +358,7 @@ def handle_sigterm(_signum, _frame) -> None:
     os._exit(143)
 
 
-def run_cmd(cmd: list[str], timeout: float = 25) -> tuple[int, str, str]:
+def run_cmd(cmd: list[str], timeout: float = 25, stdin_text: Optional[str] = None) -> tuple[int, str, str]:
     if CANCEL_EVENT.is_set():
         raise RuntimeError("collection cancelled")
     with ACTIVE_CHILDREN_LOCK:
@@ -238,6 +366,7 @@ def run_cmd(cmd: list[str], timeout: float = 25) -> tuple[int, str, str]:
             raise RuntimeError("collection cancelled")
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE if stdin_text is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -246,7 +375,7 @@ def run_cmd(cmd: list[str], timeout: float = 25) -> tuple[int, str, str]:
         )
         ACTIVE_CHILDREN.add(proc.pid)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
         terminate_process_group(proc.pid)
         try:
@@ -367,7 +496,11 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
         "printf '%s\\n' \"$STATE_OUT\"; "
         "echo \"__STATE_RC__=$STATE_RC\"; "
         "echo '---CONF---'; "
-        "sudo grep -E '^(WARN_BYTES|LIMIT_BYTES)=' /etc/gcp-egress-guard.conf || true; "
+        "sudo grep -E '^(WARN_BYTES|LIMIT_BYTES|CALIBRATION_MODE|CALIBRATION_MAX_EXEMPT_RATIO)=' /etc/gcp-egress-guard.conf || true; "
+        "echo '---CHECKPOINTS---'; "
+        "sudo cat /var/lib/gcp-egress-guard/daily_checkpoints 2>/dev/null || true; "
+        "echo '---CALIBRATION---'; "
+        "sudo cat /var/lib/gcp-egress-guard/calibration 2>/dev/null || true; "
         "echo '---MEM---'; "
         "free -m; "
         "echo '---SVC---'; "
@@ -420,9 +553,16 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
         "guard_active": None,
         "state_ok": False,
         "state_error": "state corrupt: missing state section",
+        "checkpoints_month": "",
+        "daily_checkpoints": {},
+        "vps_calibration": None,
+        "vps_calibration_mode": "",
+        "vps_calibration_max_exempt_ratio": "",
     }
     state_values = {}
     state_output = []
+    checkpoint_lines: list[str] = []
+    calibration_lines: list[str] = []
     state_rc = None
     section = ""
     for raw_line in out.splitlines():
@@ -432,6 +572,12 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
             continue
         if line == "---CONF---":
             section = "CONF"
+            continue
+        if line == "---CHECKPOINTS---":
+            section = "CHECKPOINTS"
+            continue
+        if line == "---CALIBRATION---":
+            section = "CALIBRATION"
             continue
         if line == "---MEM---":
             section = "MEM"
@@ -454,10 +600,19 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
                     key = "MONTH_UTC"
                 if key in ("MONTH_UTC", "USED_BYTES", "WARNED", "TRIPPED", "RESTORE_PENDING"):
                     state_values[key] = value.strip()
-        elif section == "CONF" and line.startswith(("WARN_BYTES=", "LIMIT_BYTES=")):
-            key, value = line.split("=", 1)
-            if value.strip().isdigit() and int(value.strip()) > 0:
-                info["warn_bytes" if key == "WARN_BYTES" else "limit_bytes"] = int(value.strip())
+        elif section == "CONF":
+            if line.startswith(("WARN_BYTES=", "LIMIT_BYTES=")):
+                key, value = line.split("=", 1)
+                if value.strip().isdigit() and int(value.strip()) > 0:
+                    info["warn_bytes" if key == "WARN_BYTES" else "limit_bytes"] = int(value.strip())
+            elif line.startswith("CALIBRATION_MODE="):
+                info["vps_calibration_mode"] = clean_config_value(line.split("=", 1)[1])
+            elif line.startswith("CALIBRATION_MAX_EXEMPT_RATIO="):
+                info["vps_calibration_max_exempt_ratio"] = clean_config_value(line.split("=", 1)[1])
+        elif section == "CHECKPOINTS":
+            checkpoint_lines.append(line)
+        elif section == "CALIBRATION":
+            calibration_lines.append(line)
         elif section == "MEM":
             if line.startswith(("Mem:", "Swap:")):
                 parts = re.split(r"\s+", line)
@@ -508,6 +663,10 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
             "state_ok": True,
             "state_error": "",
         })
+    cp_month, cp_map = parse_checkpoints_text(checkpoint_lines)
+    info["checkpoints_month"] = cp_month
+    info["daily_checkpoints"] = cp_map
+    info["vps_calibration"] = parse_calibration_text(calibration_lines)
     return info
 
 
@@ -584,6 +743,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="Path to config.env (or set GCP_VPS_CONFIG)")
     parser.add_argument("--local-dir", help="Override per-profile local directory")
+    parser.add_argument("--sync-billing", action="store_true", help="Force immediate BigQuery billing sync")
     args = parser.parse_args()
     configure_paths(args.config, args.local_dir)
     proxy_error = configure_proxy(CONFIG_FILE)
@@ -621,6 +781,32 @@ def main() -> int:
     zone = settings["zone"]
     instance_name = settings["instance_name"]
     billing_account = settings["billing_account"]
+    current_billing_month = now_billing.strftime("%Y-%m")
+    billing_cache_path = CACHE_DIR / "billing_cache.json"
+    cal_mode = settings["guard_calibration_mode"] if settings["guard_calibration_mode"] in ("display", "daily_writeback") else "display"
+    try:
+        sync_interval_min = max(5, min(1440, int(settings["billing_sync_interval_minutes"] or 60)))
+    except ValueError:
+        sync_interval_min = 60
+    try:
+        cal_max_ratio = float(settings["guard_calibration_max_exempt_ratio"] or 0.15)
+        if not math.isfinite(cal_max_ratio):
+            cal_max_ratio = 0.15
+    except ValueError:
+        cal_max_ratio = 0.15
+    cal_max_ratio = min(max(0.0, cal_max_ratio), 0.25)
+
+    billing_mod = None
+    bq_table = ""
+    bq_config_error = ""
+    if settings["billing_bq_dataset"] or settings["billing_bq_table"]:
+        try:
+            billing_mod = load_billing_module()
+            bq_table = billing_mod.resolve_billing_table(
+                project_id, billing_account, settings["billing_bq_dataset"], settings["billing_bq_table"]
+            )
+        except Exception as exc:
+            bq_config_error = str(exc)
 
     if not project_id or not instance_name:
         now_local = datetime.now().astimezone()
@@ -697,7 +883,15 @@ def main() -> int:
     except Exception as exc:
         errors.append(f"instance: {exc}")
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    cached_billing = read_billing_cache(billing_cache_path) if bq_table else None
+    need_billing_sync = bool(
+        bq_table and billing_mod is not None and (
+            args.sync_billing
+            or not billing_cache_is_fresh(cached_billing, bq_table, current_billing_month, sync_interval_min, now_utc)
+        )
+    )
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=5)
     future_names = {
         pool.submit(fetch_addresses, project_id): "addr",
         pool.submit(fetch_snapshots, project_id): "snap",
@@ -706,12 +900,34 @@ def main() -> int:
         future_names[pool.submit(fetch_disks, project_id, zone, inst_data)] = "disk"
         if inst_data.get("status") not in ("TERMINATED", "STOPPED", "STOPPING", "SUSPENDED"):
             future_names[pool.submit(fetch_vps_ssh, default_warn_bytes, default_limit_bytes)] = "ssh"
+    if need_billing_sync:
+        future_names[pool.submit(
+            billing_mod.query_monthly_billing,
+            bq_table,
+            current_billing_month,
+            project_id,
+            False,
+            project_id,
+            GCLOUD_BIN,
+            ENV,
+            run_cmd,
+        )] = "billing"
     results, failures = collect_futures(pool, future_names, timeout=55)
     disk_data = results.get("disk")
     addrs_data = results.get("addr")
     snaps_data = results.get("snap")
     ssh_data = results.get("ssh")
+    billing_result = results.get("billing")
     for name, exc in failures.items():
+        if name == "billing":
+            billing_result = {
+                "status": "error",
+                "table": bq_table,
+                "month_pt": current_billing_month,
+                "error": str(exc),
+                "synced_at": now_utc.isoformat(),
+            }
+            continue
         errors.append(f"{name}: {exc}")
     addr_ok = addrs_data is not None
     snap_ok = snaps_data is not None
@@ -801,6 +1017,157 @@ def main() -> int:
     used_gib = round(used_bytes / gib, 4) if used_bytes is not None else None
     warn_gib = round(warn_bytes / gib, 2)
     limit_gib = round(limit_bytes / gib, 2)
+
+    # Resolve BigQuery real billing summary (with graceful fallback to estimated mode).
+    billing_cache_dirty = False
+    cutoff_cache: dict = {}
+    if isinstance(cached_billing, dict) and cached_billing.get("month_pt") == current_billing_month and cached_billing.get("table") == bq_table:
+        if isinstance(cached_billing.get("cutoff_cache"), dict):
+            cutoff_cache = dict(cached_billing["cutoff_cache"])
+    if not bq_table:
+        billing_summary = {
+            "status": "error" if bq_config_error else "not_configured",
+            "table": "",
+            "month_pt": current_billing_month,
+            "error": bq_config_error,
+        }
+    elif billing_result is not None:
+        billing_summary = dict(billing_result)
+        if billing_summary.get("status") in ("ok", "table_not_ready"):
+            billing_summary.setdefault("synced_at", now_utc.isoformat())
+            billing_summary["cutoff_cache"] = cutoff_cache
+            billing_cache_dirty = True
+    elif cached_billing is not None and cached_billing.get("month_pt") == current_billing_month and cached_billing.get("table") == bq_table:
+        billing_summary = dict(cached_billing)
+    else:
+        billing_summary = {"status": "table_not_ready", "table": bq_table, "month_pt": current_billing_month}
+
+    billing_status = str(billing_summary.get("status") or "not_configured")
+    billing_source = "bigquery" if billing_status == "ok" else "estimated"
+    billing_error = str(billing_summary.get("error") or "")
+
+    # Scheme B-Daily calibration (uses only >=24h settled PT midnight anchors).
+    calibration_active = False
+    calibration_status = "disabled" if not bq_table else ("waiting_billing_table" if billing_status != "ok" else "no_midnight_checkpoint")
+    calibration_cutoff_date = ""
+    calibration_capped = False
+    calibrated_pool_used_bytes = used_bytes
+    exempt_hit_bytes = 0
+    shared_extra_bytes = 0
+    bq_standard_egress_bytes: Optional[int] = None
+    bq_other_paid_egress_bytes: Optional[int] = None
+    writeback_ok: Optional[bool] = None
+
+    if (
+        billing_mod is not None
+        and billing_status == "ok"
+        and state_ok
+        and used_bytes is not None
+        and month_utc == current_billing_month
+    ):
+        cp_month = (ssh_data or {}).get("checkpoints_month", "")
+        raw_checkpoints = (ssh_data or {}).get("daily_checkpoints", {}) if cp_month == current_billing_month else {}
+        max_usage_dt = billing_mod.parse_rfc3339(billing_summary.get("max_usage_end_time"))
+        max_export_dt = billing_mod.parse_rfc3339(billing_summary.get("max_export_time"))
+        cutoff_info, sel_reason = billing_mod.select_settled_cutoff(
+            raw_checkpoints,
+            current_billing_month,
+            now_utc,
+            max_usage_dt,
+            max_export_dt,
+            used_bytes,
+        )
+        if cutoff_info is None:
+            calibration_status = sel_reason
+        else:
+            cutoff_date = cutoff_info["cutoff_date_pt"]
+            boundary_utc = cutoff_info["boundary_utc"]
+            checkpoint_used = int(cutoff_info["checkpoint_used_bytes"])
+            cached_entry = cutoff_cache.get(cutoff_date)
+            cutoff_res = None
+            if (
+                not args.sync_billing
+                and isinstance(cached_entry, dict)
+                and cached_entry.get("status") == "ok"
+                and cached_entry.get("cutoff_boundary_utc") == boundary_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ):
+                cutoff_res = cached_entry
+            else:
+                try:
+                    cutoff_res = billing_mod.query_cutoff_egress(
+                        bq_table,
+                        current_billing_month,
+                        boundary_utc,
+                        project_id=project_id,
+                        query_project=project_id,
+                        gcloud_bin=GCLOUD_BIN,
+                        env=ENV,
+                        run_cmd_fn=run_cmd,
+                    )
+                    if cutoff_res.get("status") == "ok":
+                        cutoff_cache[cutoff_date] = cutoff_res
+                        billing_summary["cutoff_cache"] = cutoff_cache
+                        billing_cache_dirty = True
+                except Exception as exc:
+                    cutoff_res = {"status": "error", "error": str(exc)}
+            if cutoff_res and cutoff_res.get("status") == "ok":
+                bq_standard_egress_bytes = int(cutoff_res["bq_standard_egress_bytes"])
+                bq_other_paid_egress_bytes = int(cutoff_res["bq_other_paid_egress_bytes"])
+                cal = billing_mod.compute_daily_calibration(
+                    checkpoint_used,
+                    bq_standard_egress_bytes,
+                    bq_other_paid_egress_bytes,
+                    used_bytes,
+                    limit_bytes,
+                    max_exempt_ratio=cal_max_ratio,
+                )
+                calibration_active = True
+                calibration_status = "calibrated"
+                calibration_cutoff_date = cutoff_date
+                calibration_capped = bool(cal["capped"])
+                exempt_hit_bytes = int(cal["settled_exempt_bytes"])
+                shared_extra_bytes = int(cal["shared_extra_bytes"])
+                calibrated_pool_used_bytes = int(cal["effective_used_bytes"])
+
+                if cal_mode == "daily_writeback":
+                    existing_cal = (ssh_data or {}).get("vps_calibration")
+                    same_on_vps = (
+                        isinstance(existing_cal, dict)
+                        and existing_cal.get("month_pt") == current_billing_month
+                        and existing_cal.get("cutoff_date_pt") == cutoff_date
+                        and existing_cal.get("checkpoint_used_bytes") == checkpoint_used
+                        and existing_cal.get("exempt_bytes") == exempt_hit_bytes
+                        and existing_cal.get("shared_extra_bytes") == shared_extra_bytes
+                    )
+                    if not same_on_vps:
+                        ok_wb, err_wb = write_vps_calibration(
+                            current_billing_month,
+                            cutoff_date,
+                            checkpoint_used,
+                            exempt_hit_bytes,
+                            shared_extra_bytes,
+                            now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        )
+                        writeback_ok = ok_wb
+                        if not ok_wb:
+                            errors.append(f"calibration_writeback: {err_wb}")
+                    else:
+                        writeback_ok = True
+
+    if billing_cache_dirty and bq_table:
+        try:
+            cache_to_write = dict(billing_summary)
+            cache_to_write.setdefault("updated_iso", datetime.now().astimezone().isoformat())
+            cache_to_write["cache_scope"] = {"project_id": project_id, "zone": zone, "instance_name": instance_name}
+            atomic_write_json(billing_cache_path, cache_to_write)
+        except Exception:
+            pass
+
+    calibrated_pool_used_gib = round(calibrated_pool_used_bytes / gib, 4) if calibrated_pool_used_bytes is not None else None
+    exempt_hit_gib = round(exempt_hit_bytes / gib, 4) if calibration_active else None
+    shared_extra_gib = round(shared_extra_bytes / gib, 4) if calibration_active else None
+    bq_standard_egress_gib = round(bq_standard_egress_bytes / gib, 4) if bq_standard_egress_bytes is not None else None
+    other_paid_egress_gib = round(bq_other_paid_egress_bytes / gib, 4) if bq_other_paid_egress_bytes is not None else None
     free_pool_gib: Optional[float]
     if network_tier == "STANDARD":
         free_pool_gib = 200.0
@@ -889,6 +1256,21 @@ def main() -> int:
         alerts.append("跨月自动恢复待重试，请检查 gcp-egress-guard 恢复状态")
     if clock_warning:
         alerts.append(clock_warning)
+    if calibration_active and shared_extra_bytes > 0:
+        alerts.append(
+            f"检测到同结算账号跨机共享 200 GiB Standard 池：他机多占 {shared_extra_gib:.2f} GiB，已反向收紧可用额度"
+        )
+    if (
+        calibration_active
+        and calibrated_pool_used_gib is not None
+        and tripped != 1
+        and warned != 1
+        and not (used_gib is not None and warn_gib > 0 and used_gib >= warn_gib)
+        and warn_gib > 0
+        and calibrated_pool_used_gib >= warn_gib
+    ):
+        rem = max(0.0, limit_gib - calibrated_pool_used_gib)
+        alerts.append(f"校准后占池已达 {warn_gib:.0f} GiB 预警线（含跨机共享池），剩余约 {rem:.2f} GiB")
     if vm_status == "RUNNING" and ssh_data is None:
         alerts.append("IAP SSH 或流量状态采集失败；真实用量未知，不以缓存或 0 GiB 代替")
     elif vm_status == "RUNNING" and not state_ok:
@@ -965,6 +1347,37 @@ def main() -> int:
         "est_unused_ip_usd_so_far": est_unused_ip_usd_so_far,
         "est_unused_ip_usd_full_month": est_unused_ip_usd_full_month,
         "est_total_gross_usd": est_total_gross_usd,
+        "billing_source": billing_source,
+        "billing_status": billing_status,
+        "billing_error": billing_error,
+        "billing_table": bq_table,
+        "billing_synced_at": billing_summary.get("synced_at", ""),
+        "billing_currency": billing_summary.get("currency", "") if billing_source == "bigquery" else "",
+        "billing_gross_cost": billing_summary.get("gross_cost") if billing_source == "bigquery" else None,
+        "billing_free_tier_credit": billing_summary.get("free_tier_credit") if billing_source == "bigquery" else None,
+        "billing_promotion_credit": billing_summary.get("promotion_credit") if billing_source == "bigquery" else None,
+        "billing_other_credit": billing_summary.get("other_credit") if billing_source == "bigquery" else None,
+        "billing_net_cost": billing_summary.get("net_cost") if billing_source == "bigquery" else None,
+        "billing_ipv4_billed": billing_summary.get("ipv4_billed") if billing_source == "bigquery" else None,
+        "billing_max_usage_end_time": billing_summary.get("max_usage_end_time", "") if billing_source == "bigquery" else "",
+        "billing_max_export_time": billing_summary.get("max_export_time", "") if billing_source == "bigquery" else "",
+        "billing_sku_items": (billing_summary.get("sku_items") or [])[:12] if billing_source == "bigquery" else [],
+        "calibration_mode": cal_mode,
+        "calibration_max_exempt_ratio": cal_max_ratio,
+        "calibration_active": calibration_active,
+        "calibration_status": calibration_status,
+        "calibration_cutoff_date": calibration_cutoff_date,
+        "calibration_capped": calibration_capped,
+        "calibration_writeback_ok": writeback_ok,
+        "raw_nic_used_gib": used_gib,
+        "calibrated_pool_used_bytes": calibrated_pool_used_bytes if calibration_active else used_bytes,
+        "calibrated_pool_used_gib": calibrated_pool_used_gib if calibration_active else used_gib,
+        "exempt_hit_bytes": exempt_hit_bytes if calibration_active else None,
+        "exempt_hit_gib": exempt_hit_gib,
+        "shared_extra_bytes": shared_extra_bytes if calibration_active else None,
+        "shared_extra_gib": shared_extra_gib,
+        "bq_standard_egress_gib": bq_standard_egress_gib,
+        "other_paid_egress_gib": other_paid_egress_gib,
         "credit_note": settings["credit_note"],
         "cache_scope": {"project_id": project_id, "zone": zone, "instance_name": instance_name},
         "status": status,

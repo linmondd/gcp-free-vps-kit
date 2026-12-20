@@ -255,8 +255,12 @@ bash mac-widget/build.sh
 以后平时几乎不需要敲命令，真要查东西或处理状况时，在仓库目录里复制对应这一行就行：
 
 ```bash
-# 1️⃣ 我想看“用了多少流量、有没有踩红线、这个月大概多少钱”
+# 1️⃣ 我想看“用了多少流量、有没有踩红线、这个月大概多少钱”（加 --sync-billing 立即拉 BigQuery 账单）
 ./scripts/check_status.sh
+
+# 1️⃣-b 我已开启 BigQuery Billing Export，想看官方真实账单与 SKU 分项（毛费 / 免费层 / 赠金 / 净实付）
+./scripts/setup_billing_export.sh   # 首次初始化 Dataset 与净支出预算告警（随后在控制台点一次启用导出）
+./scripts/check_billing.sh          # 查询当月官方真实账单
 
 # 2️⃣ 我重启过服务器导致临时 IP 变了，或者想重新拿一份二维码
 ./scripts/generate_qr.sh --refresh-ip
@@ -312,12 +316,16 @@ gcp-free-vps-kit/
 │   └── systemd/                  # 开机前置校验、15 秒巡检定时器与 x-ui 启动依赖
 ├── scripts/
 │   ├── common.sh                 # 共用的 --config 状态目录隔离与安全 KV 解析
+│   ├── billing_bq.py             # BigQuery 真实账单查询与方案 B-Daily 按天沉淀计算模块
+│   ├── setup_billing_export.sh   # 一键初始化 BigQuery billing_export 数据集与净支出预算告警
+│   ├── check_billing.sh          # 命令行查看官方真实账单（毛费/免费层/赠金/净实付）
 │   ├── generate_qr.sh            # 重生成终端 + PNG 二维码，支持拉起 Mac 小火箭
 │   ├── open_panel.sh             # 通过 IAP SSH 加密隧道打开本地 3X-UI 后台
-│   ├── check_status.sh           # 终端版一键体检红线、已用流量与当月已计粗估
+│   ├── check_status.sh           # 终端版一键体检红线、校准流量与账单摘要
 │   ├── teardown.sh               # 销毁实例与关联静态 IP（默认保留项目级防火墙）
 │   ├── setup_windows_client.sh   # 一键接管 Windows v2rayN：写库导入节点+开系统代理
 │   └── windows_preflight.ps1     # Windows 装机前体检（安全软件/Google 连通性）
+├── tests/                        # 脱敏回归测试套件（python3 tests/run_all.py）
 ├── mac-widget/                   # macOS 原生菜单栏/桌面悬浮监控小组件
 ├── win-widget/                   # Windows 托盘流量油表（免 SDK 编译，见 win-widget/README.md）
 └── docs/

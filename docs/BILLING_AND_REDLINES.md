@@ -58,8 +58,45 @@ Google Cloud 是**按 SKU 分项计费**的，这台机器一共只涉及以下 
 3. 逐项对照：
    - `E2 Micro Instance Core / Ram` → 应被免费层全额抵扣，净应付 **`0`**；
    - `Storage PD Capacity` → 应被免费层全额抵扣，净应付 **`0`**；
-   - `External IP` → 核对实际费用与是否已有月度/促销赠金抵扣；
+   - `External IP`（SKU `C054-7F72-A02E` 等）→ 核对实际费用与是否已有月度/促销赠金抵扣；
    - `Network Internet Egress` → SKU 必须标明 **`Standard Tier`** 且 200 GiB 内净应付 **`0`**（**绝不能出现 Premium Tier 或 China Egress 高价项**）。
+
+---
+
+## 三之二、BigQuery 真实账单导出与方案 B-Daily 按天沉淀流量校准
+
+开源模板默认关闭 BigQuery（保持零额外配置、按公开单价粗估）；如果你希望小组件和命令行自动拉取 GCP 官方真实账单，并区分「占 200 GiB 免费池」与「免占池命中流量」，按下面 3 步开启即可（BigQuery 永久免费层提供每月 `10 GiB` 存储与 `1 TiB` 查询额度，本工具单月账单查询仅扫描数 KB～数 MB）：
+
+### 1. 一键初始化 Dataset 与净支出预算告警
+
+```bash
+./scripts/setup_billing_export.sh
+```
+
+脚本会幂等完成：
+- 启用 `bigquery.googleapis.com` 与 `billingbudgets.googleapis.com`；
+- 在当前项目创建 `US` 多区域 BigQuery Dataset（默认 `billing_export`）；
+- 创建一条**扣除所有折扣与赠金后的净支出预算告警**（`include-all-credits`，默认 USD 为 `1`，JPY 为 `150`，可通过 `--net-budget` 调整）；
+- 将 `BILLING_BQ_DATASET`、`BILLING_BQ_TABLE`（默认推导为 Standard 表 `gcp_billing_export_v1_<BILLING_ID>`，如需 Detailed 表可自行覆盖）、`BILLING_SYNC_INTERVAL_MINUTES="60"`、`GUARD_CALIBRATION_MODE="display"`、`GUARD_CALIBRATION_MAX_EXEMPT_RATIO="0.15"` 写入本地 `config.env`。
+
+### 2. 在网页端手动点一次开启导出（约 30 秒）
+
+1. 打开 Google Cloud Console → [Billing Export](https://console.cloud.google.com/billing/export)；
+2. 切到 **BIGQUERY EXPORT** 标签；
+3. 开启 **Standard usage cost**（推荐）或 **Detailed usage cost**，项目选当前部署项目，数据集选 `billing_export`，保存即可。
+
+> [!NOTE]
+> Billing Export **不会回溯历史账单**，首次落表通常需要数小时。在表尚未生成期间，小组件与 `./scripts/check_status.sh` 会自动无缝回退到公开单价粗估模式，不会报错或影响代理。
+
+### 3. 查账与方案 B-Daily 原理
+
+随时运行 `./scripts/check_billing.sh`（可加 `--month YYYY-MM`、`--all-projects` 或 `--json`）查看拆清的 **毛费用 / `FREE_TIER` 免费层命中 / `PROMOTION` 赠金命中 / 其他抵扣 / 现金净实付** 与 SKU 明细；小组件后台默认每 60 分钟自动刷新一次账单缓存，手动点击 `↻` 则立即传 `--sync-billing` 强制同步。
+
+方案 B-Daily（按天沉淀流量校准）的 4 道安全阀：
+- **零点锚点与 24 小时沉淀门禁**：VPS 守护每天太平洋时间零点后首次运行将累计网卡字节写入 `daily_checkpoints`；采集器仅选取**已沉淀满 24 小时**且被 BigQuery `max_export_time` 完整覆盖的闭合日界线，规避 2～24 小时入库延迟误差。
+- **严禁把付费流量算成免占池**：`Carrier Peering`、`Premium Tier` 等所有其他付费出站 SKU（即使被赠金抵扣为实付 `0`）都会被单独剔除，绝不计入免占池差值。
+- **15% 安全帽与 `display` / `daily_writeback` 双开关**：开源模板默认 `GUARD_CALIBRATION_MODE="display"`（仅校准小组件展示，VPS 保持纯网卡保守熔断）；设为 `daily_writeback` 时，采集器将合法校准结果经 IAP SSH 原子写回 VPS `calibration` 文件，守护内仍二次强制夹紧在 `GUARD_CALIBRATION_MAX_EXEMPT_RATIO`（默认 `0.15`，硬上限 `0.25`）。
+- **跨机共享池反向收紧与 Fail-Closed**：当 BigQuery 账号级 Standard 出站大于本机网卡读数时（说明同账号他机也在消耗 200 GiB 免费池），自动将 `EXEMPT_BYTES` 置 `0` 并写入 `SHARED_EXTRA_BYTES` 提前预警与熔断；跨 `MONTH_PT` 自动清空作废旧校准，校准文件若为 symlink、非 `root:root`、组/其他可写或字段损坏，守护直接忽略并退回纯网卡计数。
 
 ---
 

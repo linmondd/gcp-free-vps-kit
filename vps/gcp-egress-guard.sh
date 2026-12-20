@@ -10,11 +10,15 @@ WARN_BYTES="204010946560"   # 190 GiB
 LIMIT_BYTES="214748364800"  # 200 GiB
 STATE_FILE="/var/lib/gcp-egress-guard/state"
 SENTINEL_FILE="/var/lib/gcp-egress-guard/initialized"
+DAILY_CHECKPOINTS_FILE="/var/lib/gcp-egress-guard/daily_checkpoints"
+CALIBRATION_FILE="/var/lib/gcp-egress-guard/calibration"
 LOCK_FILE="/run/gcp-egress-guard.lock"
 UNLOCK_FLAG="/etc/gcp-egress-guard.unlock"
 # Google Cloud billing months roll over at midnight US Pacific Time, NOT UTC.
 # A POSIX TZ string encodes the DST rules, so this works without tzdata.
 BILLING_TZ="PST8PDT,M3.2.0,M11.1.0"
+CALIBRATION_MODE="display"
+CALIBRATION_MAX_EXEMPT_RATIO="0.15"
 
 # Strictly parse whitelist config keys without sourcing arbitrary shell code.
 # Reject symlinks and files writable by group/other: this file is read by root.
@@ -43,11 +47,15 @@ if [ -e "$CONF_FILE" ] || [ -L "$CONF_FILE" ]; then
     case "$ck" in
       WARN_BYTES)    WARN_BYTES="$cv" ;;
       LIMIT_BYTES)   LIMIT_BYTES="$cv" ;;
-      STATE_FILE)    STATE_FILE="$cv" ;;
-      SENTINEL_FILE) SENTINEL_FILE="$cv" ;;
-      LOCK_FILE)     LOCK_FILE="$cv" ;;
-      UNLOCK_FLAG)   UNLOCK_FLAG="$cv" ;;
-      BILLING_TZ)    [ -n "$cv" ] && BILLING_TZ="$cv" ;;
+      STATE_FILE)                  STATE_FILE="$cv" ;;
+      SENTINEL_FILE)               SENTINEL_FILE="$cv" ;;
+      DAILY_CHECKPOINTS_FILE)      [ -n "$cv" ] && DAILY_CHECKPOINTS_FILE="$cv" ;;
+      CALIBRATION_FILE)            [ -n "$cv" ] && CALIBRATION_FILE="$cv" ;;
+      LOCK_FILE)                   LOCK_FILE="$cv" ;;
+      UNLOCK_FLAG)                 UNLOCK_FLAG="$cv" ;;
+      BILLING_TZ)                  [ -n "$cv" ] && BILLING_TZ="$cv" ;;
+      CALIBRATION_MODE)            [ -n "$cv" ] && CALIBRATION_MODE="$cv" ;;
+      CALIBRATION_MAX_EXEMPT_RATIO) [ -n "$cv" ] && CALIBRATION_MAX_EXEMPT_RATIO="$cv" ;;
     esac
   done < "$CONF_FILE"
 fi
@@ -72,6 +80,37 @@ if [ "$WARN_BYTES" -gt "$LIMIT_BYTES" ]; then
   exit 1
 fi
 
+# Parse decimal ratio (e.g. 0.15) into basis points (0..10000), hard-clamped <= 2500 (25%).
+ratio_to_bps() {
+  local raw="${1:-0.15}"
+  local whole frac bps
+  if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+    whole="$raw"
+    frac="0000"
+  elif [[ "$raw" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    whole="${BASH_REMATCH[1]}"
+    frac="${BASH_REMATCH[2]}0000"
+    frac="${frac:0:4}"
+  else
+    printf '1500\n'
+    return 0
+  fi
+  if [ "$((10#$whole))" -ge 1 ]; then
+    bps=10000
+  else
+    bps=$((10#$frac))
+  fi
+  if [ "$bps" -gt 2500 ]; then
+    bps=2500
+  elif [ "$bps" -lt 0 ]; then
+    bps=0
+  fi
+  printf '%s\n' "$bps"
+}
+
+MAX_EXEMPT_BPS="$(ratio_to_bps "$CALIBRATION_MAX_EXEMPT_RATIO")"
+MAX_EXEMPT_BYTES=$(( (LIMIT_BYTES / 10000) * MAX_EXEMPT_BPS + ((LIMIT_BYTES % 10000) * MAX_EXEMPT_BPS) / 10000 ))
+
 BOOT_MODE=0
 if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
@@ -89,6 +128,8 @@ if ! flock -w 10 9; then
 fi
 
 NOW_MONTH="$(TZ="$BILLING_TZ" date +%Y-%m)"
+NOW_DATE="$(TZ="$BILLING_TZ" date +%Y-%m-%d)"
+NOW_EPOCH="$(date +%s)"
 NOW_BOOT="$(cat /proc/sys/kernel/random/boot_id)"
 
 is_excluded_iface() {
@@ -182,6 +223,153 @@ write_state_atomic() {
   sync "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$STATE_FILE"
   [ -f "$SENTINEL_FILE" ] || { : > "$SENTINEL_FILE" && chmod 600 "$SENTINEL_FILE"; }
+}
+
+update_daily_checkpoints_atomic() {
+  [ "$DRY_RUN" = "1" ] && return 0
+  local m="$1" used="$2" d="$3" ep="$4"
+  case "$d" in
+    "${m}-"*) ;;
+    *) return 0 ;;
+  esac
+  is_uint "$used" || return 0
+  is_uint "$ep" || return 0
+  mkdir -p "$(dirname "$DAILY_CHECKPOINTS_FILE")"
+  local cp_month="" already_recorded=0 line ck cv
+  local kept=""
+  if [ -f "$DAILY_CHECKPOINTS_FILE" ] && [ ! -L "$DAILY_CHECKPOINTS_FILE" ]; then
+    while IFS='=' read -r ck cv || [ -n "${ck:-}" ]; do
+      [ -z "${ck:-}" ] && continue
+      if [ "$ck" = "MONTH_PT" ]; then
+        cp_month="$cv"
+      elif [[ "$ck" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ "$ck" == "${m}-"* ]]; then
+        if [ "$ck" = "$d" ]; then
+          already_recorded=1
+        fi
+        kept="${kept}${ck}=${cv}"$'\n'
+      fi
+    done < "$DAILY_CHECKPOINTS_FILE"
+  fi
+  if [ "$cp_month" = "$m" ] && [ "$already_recorded" -eq 1 ]; then
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp "${DAILY_CHECKPOINTS_FILE}.tmp.XXXXXX")"
+  chmod 600 "$tmp"
+  {
+    printf 'MONTH_PT=%s\n' "$m"
+    if [ "$cp_month" = "$m" ] && [ -n "$kept" ]; then
+      printf '%s' "$kept"
+    fi
+    printf '%s=%s:%s\n' "$d" "$used" "$ep"
+  } > "$tmp"
+  sync "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$DAILY_CHECKPOINTS_FILE"
+}
+
+reset_month_calibration_files() {
+  [ "$DRY_RUN" = "1" ] && return 0
+  local m="$1"
+  rm -f "$CALIBRATION_FILE"
+  if [ -e "$DAILY_CHECKPOINTS_FILE" ] || [ -L "$DAILY_CHECKPOINTS_FILE" ]; then
+    local tmp
+    mkdir -p "$(dirname "$DAILY_CHECKPOINTS_FILE")"
+    tmp="$(mktemp "${DAILY_CHECKPOINTS_FILE}.tmp.XXXXXX")"
+    chmod 600 "$tmp"
+    printf 'MONTH_PT=%s\n' "$m" > "$tmp"
+    sync "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$DAILY_CHECKPOINTS_FILE"
+  fi
+}
+
+CAL_EFFECTIVE_EXEMPT=0
+CAL_SHARED_EXTRA=0
+CAL_ACTIVE=0
+CAL_CUTOFF_DATE=""
+
+# Read optional root-owned calibration file. Any security or integrity anomaly
+# fails closed to raw NIC counting (exempt=0, shared_extra=0).
+read_calibration() {
+  local cur_month="$1" cur_used="$2"
+  CAL_EFFECTIVE_EXEMPT=0
+  CAL_SHARED_EXTRA=0
+  CAL_ACTIVE=0
+  CAL_CUTOFF_DATE=""
+
+  [ "$CALIBRATION_MODE" = "daily_writeback" ] || return 0
+  if [ ! -e "$CALIBRATION_FILE" ] && [ ! -L "$CALIBRATION_FILE" ]; then
+    return 0
+  fi
+  if [ -L "$CALIBRATION_FILE" ] || [ ! -f "$CALIBRATION_FILE" ]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring invalid calibration file (symlink or non-regular file); falling back to raw NIC"
+    return 0
+  fi
+  local cmeta cowner cmode
+  cmeta="$(stat -c '%u:%g:%a' "$CALIBRATION_FILE" 2>/dev/null || true)"
+  cowner="${cmeta%:*}"
+  cmode="${cmeta##*:}"
+  if [ "$cowner" != "0:0" ]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring calibration file not owned by root:root; falling back to raw NIC"
+    return 0
+  fi
+  if ! [[ "$cmode" =~ ^[0-7]{3,4}$ ]] || [ "$((8#$cmode & 8#022))" -ne 0 ]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring group/other-writable calibration file; falling back to raw NIC"
+    return 0
+  fi
+
+  local c_month="" c_cutoff="" c_ckpt="" c_exempt="" c_shared="" c_updated="" ck cv
+  while IFS='=' read -r ck cv || [ -n "${ck:-}" ]; do
+    ck="$(printf '%s' "$ck" | tr -d '[:space:]')"
+    [ -z "$ck" ] && continue
+    case "$ck" in \#*) continue ;; esac
+    cv="${cv%%#*}"
+    cv="$(printf '%s' "$cv" | tr -d '[:space:]"'\''')"
+    case "$ck" in
+      MONTH_PT)              c_month="$cv" ;;
+      CUTOFF_DATE_PT)        c_cutoff="$cv" ;;
+      CHECKPOINT_USED_BYTES) c_ckpt="$cv" ;;
+      EXEMPT_BYTES)          c_exempt="$cv" ;;
+      SHARED_EXTRA_BYTES)    c_shared="$cv" ;;
+      UPDATED_AT)            c_updated="$cv" ;;
+    esac
+  done < "$CALIBRATION_FILE"
+
+  if [ "$c_month" != "$cur_month" ]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring stale calibration file (month=$c_month cur=$cur_month); falling back to raw NIC"
+    return 0
+  fi
+  if ! [[ "$c_cutoff" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || [[ "$c_cutoff" != "${cur_month}-"* ]]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring calibration file with invalid CUTOFF_DATE_PT; falling back to raw NIC"
+    return 0
+  fi
+  if ! is_uint "$c_ckpt" || ! is_uint "$c_exempt" || ! is_uint "$c_shared"; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring calibration file with invalid numeric fields; falling back to raw NIC"
+    return 0
+  fi
+  if [ -z "$c_updated" ]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring calibration file missing UPDATED_AT; falling back to raw NIC"
+    return 0
+  fi
+  if [ "$c_ckpt" -gt "$cur_used" ]; then
+    logger -t gcp-egress-guard -p user.warning "Ignoring calibration file (checkpoint $c_ckpt > current used $cur_used); falling back to raw NIC"
+    return 0
+  fi
+
+  local eff_exempt="$c_exempt"
+  if [ "$c_shared" -gt 0 ]; then
+    eff_exempt=0
+  fi
+  if [ "$eff_exempt" -gt "$MAX_EXEMPT_BYTES" ]; then
+    eff_exempt="$MAX_EXEMPT_BYTES"
+  fi
+  if [ "$eff_exempt" -gt "$cur_used" ]; then
+    eff_exempt="$cur_used"
+  fi
+  CAL_EFFECTIVE_EXEMPT="$eff_exempt"
+  CAL_SHARED_EXTRA="$c_shared"
+  CAL_CUTOFF_DATE="$c_cutoff"
+  CAL_ACTIVE=1
+  return 0
 }
 
 enforce_proxy_block() {
@@ -297,6 +485,7 @@ if [ "$BOOT_MODE" -eq 1 ]; then
         BOOT_RESTORE_PENDING=1
       fi
       write_state_atomic "$NOW_MONTH" "$NOW_BOOT" "$BOOT_RAW" "0" "0" "0" "$BOOT_IFACE" "$BOOT_RESTORE_PENDING"
+      reset_month_calibration_files "$NOW_MONTH"
       clear_proxy_block
     else
       logger -t gcp-egress-guard -p user.warning "Network counter unavailable during boot; deferring new-month initialization and block removal to timer"
@@ -345,6 +534,7 @@ elif [[ "$NOW_MONTH" < "$S_MONTH" ]]; then
   [ "$RESTORE_PENDING" = "1" ] && NEED_RESTORE=1
 elif [[ "$NOW_MONTH" > "$S_MONTH" ]]; then
   [ "$DRY_RUN" = "1" ] || rm -f "$UNLOCK_FLAG"
+  reset_month_calibration_files "$NOW_MONTH"
   if { [ -z "$S_IFACE" ] || [ "$S_IFACE" = "$IFACE" ]; } && [ "$S_BOOT" = "$NOW_BOOT" ] && [ "$RAW" -ge "$S_LAST_RAW" ]; then
     USED_BYTES=$((RAW - S_LAST_RAW))
   fi
@@ -367,11 +557,25 @@ else
   [ "$RESTORE_PENDING" = "1" ] && NEED_RESTORE=1
 fi
 
+# Apply Scheme B-Daily calibration only when CALIBRATION_MODE=daily_writeback.
+if [ "$CLOCK_ROLLBACK" -eq 0 ]; then
+  read_calibration "$STATE_MONTH" "$USED_BYTES"
+  update_daily_checkpoints_atomic "$STATE_MONTH" "$USED_BYTES" "$NOW_DATE" "$NOW_EPOCH"
+fi
+EFFECTIVE_USED_BYTES=$((USED_BYTES - CAL_EFFECTIVE_EXEMPT + CAL_SHARED_EXTRA))
+if [ "$EFFECTIVE_USED_BYTES" -lt 0 ]; then
+  EFFECTIVE_USED_BYTES=0
+fi
+
 # Layer 2: 200 GiB Proxy Cutoff (keep VM & IAP alive)
-if [ "$USED_BYTES" -ge "$LIMIT_BYTES" ] || [ "$TRIPPED" = "1" ]; then
+if [ "$EFFECTIVE_USED_BYTES" -ge "$LIMIT_BYTES" ] || [ "$TRIPPED" = "1" ]; then
   if [ "$CLOCK_ROLLBACK" -eq 0 ] && [ "$STATE_RC" -eq 0 ] && [ "$S_MONTH" = "$NOW_MONTH" ] && [ -f "$UNLOCK_FLAG" ]; then
     if [ "$DRY_RUN" = "1" ]; then
-      echo "[DRY_RUN] UNLOCKED used_bytes=$USED_BYTES warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — unlock flag honored"
+      if [ "$CAL_ACTIVE" -eq 1 ]; then
+        echo "[DRY_RUN] UNLOCKED used_bytes=$USED_BYTES effective_used_bytes=$EFFECTIVE_USED_BYTES exempt_bytes=$CAL_EFFECTIVE_EXEMPT shared_extra_bytes=$CAL_SHARED_EXTRA warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — unlock flag honored"
+      else
+        echo "[DRY_RUN] UNLOCKED used_bytes=$USED_BYTES warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — unlock flag honored"
+      fi
       exit 0
     fi
     clear_proxy_block
@@ -382,7 +586,7 @@ if [ "$USED_BYTES" -ge "$LIMIT_BYTES" ] || [ "$TRIPPED" = "1" ]; then
   if [ "$STATE_RC" -eq 0 ] && [ "$S_TRIPPED" = "1" ] && [ "$STATE_MONTH" = "$S_MONTH" ] && proxy_block_is_effective; then
     exit 0
   fi
-  if trigger_trip "$USED_BYTES" "proxy-cutoff"; then
+  if trigger_trip "$EFFECTIVE_USED_BYTES" "proxy-cutoff"; then
     exit 0
   else
     exit 1
@@ -431,20 +635,28 @@ if [ "$NEED_RESTORE" -eq 1 ]; then
 fi
 
 # Layer 1: 190 GiB Warning only (keep proxy running)
-if [ "$USED_BYTES" -ge "$WARN_BYTES" ]; then
+if [ "$EFFECTIVE_USED_BYTES" -ge "$WARN_BYTES" ]; then
   if [ "$DRY_RUN" = "1" ]; then
-    echo "[DRY_RUN] WARN: used_bytes=$USED_BYTES warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — proxy stays running"
+    if [ "$CAL_ACTIVE" -eq 1 ]; then
+      echo "[DRY_RUN] WARN: used_bytes=$USED_BYTES effective_used_bytes=$EFFECTIVE_USED_BYTES exempt_bytes=$CAL_EFFECTIVE_EXEMPT shared_extra_bytes=$CAL_SHARED_EXTRA warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — proxy stays running"
+    else
+      echo "[DRY_RUN] WARN: used_bytes=$USED_BYTES warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — proxy stays running"
+    fi
     exit 0
   fi
   if [ "$WARNED" != "1" ]; then
-    logger -t gcp-egress-guard -p user.warning "WARN: used_bytes=$USED_BYTES reached warn_bytes=$WARN_BYTES (cutoff at $LIMIT_BYTES)"
+    logger -t gcp-egress-guard -p user.warning "WARN: used_bytes=$USED_BYTES effective_used_bytes=$EFFECTIVE_USED_BYTES reached warn_bytes=$WARN_BYTES (cutoff at $LIMIT_BYTES)"
   fi
   write_state_atomic "$STATE_MONTH" "$NOW_BOOT" "$LAST_RAW" "$USED_BYTES" "1" "0" "$IFACE" "$RESTORE_PENDING"
   exit 0
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
-  echo "[DRY_RUN] OK used_bytes=$USED_BYTES warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — below warn threshold"
+  if [ "$CAL_ACTIVE" -eq 1 ]; then
+    echo "[DRY_RUN] OK used_bytes=$USED_BYTES effective_used_bytes=$EFFECTIVE_USED_BYTES exempt_bytes=$CAL_EFFECTIVE_EXEMPT shared_extra_bytes=$CAL_SHARED_EXTRA warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — below warn threshold"
+  else
+    echo "[DRY_RUN] OK used_bytes=$USED_BYTES warn_bytes=$WARN_BYTES limit_bytes=$LIMIT_BYTES — below warn threshold"
+  fi
   exit 0
 fi
 

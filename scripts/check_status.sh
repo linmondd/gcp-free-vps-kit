@@ -13,6 +13,7 @@ LOCAL_DIR="${LOCAL_DIR:-}"
 LOCAL_DIR_EXPLICIT=0
 [ -n "${LOCAL_DIR:-}" ] && LOCAL_DIR_EXPLICIT=1
 STOP_OPTIONS=0
+SYNC_BILLING=0
 
 while [ "$#" -gt 0 ]; do
   if [ "$STOP_OPTIONS" -eq 1 ]; then
@@ -32,9 +33,13 @@ while [ "$#" -gt 0 ]; do
       LOCAL_DIR_EXPLICIT=1
       shift 2
       ;;
+    --sync-billing)
+      SYNC_BILLING=1
+      shift
+      ;;
     --) STOP_OPTIONS=1; shift ;;
     -h|--help)
-      echo "Usage: ./scripts/check_status.sh [--config <path>] [--local-dir <dir>]"
+      echo "Usage: ./scripts/check_status.sh [--config <path>] [--local-dir <dir>] [--sync-billing]"
       echo "Exit codes: 0 healthy, 1 invalid input/collection output, 2 alerts or errors present."
       exit 0
       ;;
@@ -46,8 +51,11 @@ LOCAL_DIR="$(resolve_local_dir "$REPO_DIR" "$CONFIG_FILE" "$CONFIG_EXPLICIT" "$L
 [ -f "$CONFIG_FILE" ] || { echo "ERROR: config file not found: $CONFIG_FILE (run ./deploy.sh first)" >&2; exit 1; }
 apply_gcloud_proxy "$CONFIG_FILE"
 
+COLLECT_ARGS=(--config "$CONFIG_FILE" --local-dir "$LOCAL_DIR")
+[ "$SYNC_BILLING" -eq 1 ] && COLLECT_ARGS+=(--sync-billing)
+
 RAW_JSON=""
-if ! RAW_JSON="$(GCP_VPS_KIT_ROOT="$REPO_DIR" GCP_VPS_CONFIG="$CONFIG_FILE" python3 "$COLLECTOR" --config "$CONFIG_FILE" --local-dir "$LOCAL_DIR")"; then
+if ! RAW_JSON="$(GCP_VPS_KIT_ROOT="$REPO_DIR" GCP_VPS_CONFIG="$CONFIG_FILE" python3 "$COLLECTOR" "${COLLECT_ARGS[@]}")"; then
   echo "ERROR: status collection failed; no trustworthy live status was produced." >&2
   exit 1
 fi
@@ -114,8 +122,21 @@ if isinstance(disk_type, list):
     disk_type = ",".join(str(x) for x in disk_type) or "--"
 print(f"Free Rules  : machine={shown(s.get('machine_type'))} ({shown(s.get('provisioning_model'))}), disk={shown(s.get('disk_size_gb'))}GB {shown(disk_type)} ({shown(s.get('snapshot_count'))} snaps), net={shown(s.get('network_tier'))}")
 print(f"Egress      : {shown(s.get('used_gib'), '.3f')} GiB used | Warn {shown(s.get('warn_gib'), '.0f')} GiB | Cutoff {shown(s.get('limit_gib'), '.0f')} GiB | Reset in {shown(s.get('days_until_utc_reset'))} days")
+if s.get("calibration_active"):
+    cap_tag = " (capped)" if s.get("calibration_capped") else ""
+    extra_tag = f" | Shared extra {shown(s.get('shared_extra_gib'), '.3f')} GiB" if (s.get("shared_extra_gib") or 0) > 0 else ""
+    print(f"Calibration : Pool {shown(s.get('calibrated_pool_used_gib'), '.3f')} GiB | Exempt {shown(s.get('exempt_hit_gib'), '.3f')} GiB{cap_tag} | Cutoff {shown(s.get('calibration_cutoff_date'))}{extra_tag}")
 print(f"Services    : IAP SSH={yes_no(s.get('ssh_ok'))} | State={'OK' if s.get('state_ok') else 'UNKNOWN'} | 3X-UI={'active' if s.get('xui_active') else ('inactive' if s.get('xui_active') is False else 'unknown')} | EgressGuard={'active' if s.get('guard_active') else ('inactive' if s.get('guard_active') is False else 'unknown')}")
-print(f"Est. Gross  : External IP in-use ~${money(s.get('est_ip_usd_full_month'))}/mo; unused IP ~${money(s.get('est_unused_ip_usd_full_month'))}/mo; Egress overage ${money(s.get('overage_usd'))}; MTD so far ~${money(s.get('est_total_gross_usd'))}")
+if s.get("billing_source") == "bigquery" and s.get("billing_gross_cost") is not None:
+    cur = s.get("billing_currency") or "USD"
+    print(
+        f"Real Billing: Gross {money(s.get('billing_gross_cost'))} {cur} | "
+        f"FREE_TIER {money(s.get('billing_free_tier_credit'))} | "
+        f"PROMOTION {money(s.get('billing_promotion_credit'))} | "
+        f"Net {money(s.get('billing_net_cost'))} {cur}"
+    )
+else:
+    print(f"Est. Gross  : External IP in-use ~${money(s.get('est_ip_usd_full_month'))}/mo; unused IP ~${money(s.get('est_unused_ip_usd_full_month'))}/mo; Egress overage ${money(s.get('overage_usd'))}; MTD so far ~${money(s.get('est_total_gross_usd'))}")
 if s.get("restore_pending"):
     print("Note        : RESTORE_PENDING=1 (cross-month x-ui restore has not yet been confirmed)")
 if alerts:

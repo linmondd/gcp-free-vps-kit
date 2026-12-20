@@ -5,6 +5,7 @@
 set -euo pipefail
 
 REPO="${1:-/root/gcp-free-vps-kit}"
+shift || true
 cd "$REPO"
 
-exec python3 mac-widget/scripts/collect_status.py --config config.env --local-dir local
+exec python3 mac-widget/scripts/collect_status.py --config config.env --local-dir local "$@"

@@ -14,6 +14,25 @@ struct CacheScope: Codable, Equatable {
     }
 }
 
+struct BillingSKUItem: Codable, Identifiable {
+    var id: String { "\(sku_id ?? "")-\(description ?? "")-\(service ?? "")" }
+    let project_id: String?
+    let service: String?
+    let sku_id: String?
+    let description: String?
+    let tag: String?
+    let usage_amount: Double?
+    let usage_unit: String?
+    let usage_pricing_amount: Double?
+    let pricing_unit: String?
+    let gross_cost: Double?
+    let free_tier_credit: Double?
+    let promotion_credit: Double?
+    let other_credit: Double?
+    let net_cost: Double?
+    let currency: String?
+}
+
 struct VPSStatus: Codable {
     let updated_at: String
     let updated_iso: String
@@ -65,6 +84,37 @@ struct VPSStatus: Codable {
     let est_unused_ip_usd_so_far: Double?
     let est_unused_ip_usd_full_month: Double?
     let est_total_gross_usd: Double?
+    let billing_source: String?
+    let billing_status: String?
+    let billing_error: String?
+    let billing_table: String?
+    let billing_synced_at: String?
+    let billing_currency: String?
+    let billing_gross_cost: Double?
+    let billing_free_tier_credit: Double?
+    let billing_promotion_credit: Double?
+    let billing_other_credit: Double?
+    let billing_net_cost: Double?
+    let billing_ipv4_billed: Bool?
+    let billing_max_usage_end_time: String?
+    let billing_max_export_time: String?
+    let billing_sku_items: [BillingSKUItem]?
+    let calibration_mode: String?
+    let calibration_max_exempt_ratio: Double?
+    let calibration_active: Bool?
+    let calibration_status: String?
+    let calibration_cutoff_date: String?
+    let calibration_capped: Bool?
+    let calibration_writeback_ok: Bool?
+    let raw_nic_used_gib: Double?
+    let calibrated_pool_used_bytes: Int64?
+    let calibrated_pool_used_gib: Double?
+    let exempt_hit_bytes: Int64?
+    let exempt_hit_gib: Double?
+    let shared_extra_bytes: Int64?
+    let shared_extra_gib: Double?
+    let bq_standard_egress_gib: Double?
+    let other_paid_egress_gib: Double?
     let credit_note: String
     let cache_scope: CacheScope?
     let status: String?
@@ -532,13 +582,17 @@ final class MonitorStore: ObservableObject {
             var errMsg: String?
 
             do {
+                var collectorArgs = [
+                    AppPaths.collectorScript,
+                    "--config", AppPaths.configFile,
+                    "--local-dir", AppPaths.localDir
+                ]
+                if manual {
+                    collectorArgs.append("--sync-billing")
+                }
                 let child = try ManagedChildProcess.launch(
                     executable: AppPaths.pythonBin,
-                    arguments: [
-                        AppPaths.collectorScript,
-                        "--config", AppPaths.configFile,
-                        "--local-dir", AppPaths.localDir
-                    ],
+                    arguments: collectorArgs,
                     environment: env,
                     stdout: outPipe,
                     stderr: errPipe
@@ -1192,15 +1246,17 @@ struct MonitorDashboardView: View {
     }
 
     private func trafficCard(_ s: VPSStatus) -> some View {
-        let used = s.used_gib
-        let ratio = used.map { s.limit_gib > 0 ? min(1.0, max(0.0, $0 / s.limit_gib)) : 0.0 } ?? 0.0
-        let isWarn = s.warned == 1 || (used.map { s.warn_gib > 0 && $0 >= s.warn_gib } ?? false)
+        let calActive = s.calibration_active == true
+        let displayUsed = calActive ? (s.calibrated_pool_used_gib ?? s.used_gib) : s.used_gib
+        let rawUsed = s.raw_nic_used_gib ?? s.used_gib
+        let ratio = displayUsed.map { s.limit_gib > 0 ? min(1.0, max(0.0, $0 / s.limit_gib)) : 0.0 } ?? 0.0
+        let isWarn = s.warned == 1 || (displayUsed.map { s.warn_gib > 0 && $0 >= s.warn_gib } ?? false)
         let tripConfirmed = s.tripped == 1 && s.xui_active != nil
-        let barColor: Color = used == nil ? .gray : (tripConfirmed || ratio >= 1.0 ? .red : (s.tripped == 1 || isWarn ? .orange : .green))
+        let barColor: Color = displayUsed == nil ? .gray : (tripConfirmed || ratio >= 1.0 ? .red : (s.tripped == 1 || isWarn ? .orange : .green))
 
         return cardBox {
             HStack(alignment: .firstTextBaseline) {
-                Text("本月出站流量油表")
+                Text(calActive ? "本月占 200G 免费池（已校准）" : "本月出站流量油表")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1210,14 +1266,14 @@ struct MonitorDashboardView: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(used.map { String(format: "%.1f", $0) } ?? "--")
+                Text(displayUsed.map { String(format: "%.1f", $0) } ?? "--")
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                     .monospacedDigit()
                 Text(String(format: "/ %.0f GiB 断代理线", s.limit_gib))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(used == nil ? "--" : String(format: "%.1f%%", ratio * 100))
+                Text(displayUsed == nil ? "--" : String(format: "%.1f%%", ratio * 100))
                     .font(.system(size: 12, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(barColor)
@@ -1229,10 +1285,38 @@ struct MonitorDashboardView: View {
                         .fill(Color.secondary.opacity(0.16))
                     RoundedRectangle(cornerRadius: 4)
                         .fill(barColor)
-                        .frame(width: used == nil ? 0 : max(4, geo.size.width * ratio))
+                        .frame(width: displayUsed == nil ? 0 : max(4, geo.size.width * ratio))
                 }
             }
             .frame(height: 8)
+
+            if calActive {
+                let exemptVal = s.exempt_hit_gib ?? 0.0
+                let rawVal = rawUsed ?? 0.0
+                let cutoff = s.calibration_cutoff_date ?? ""
+                let capNote = s.calibration_capped == true ? "（已达放宽安全帽）" : ""
+                Text(String(format: "免占池命中 %.1f GiB（不占上限）%@ · 网卡总出站 %.1f GiB · 校准基线 %@", exemptVal, capNote, rawVal, cutoff))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                if let shared = s.shared_extra_gib, shared > 0 {
+                    Text(String(format: "跨机共享池额外消耗 %.2f GiB（已反向收紧额度）", shared))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.orange)
+                }
+                if let otherPaid = s.other_paid_egress_gib, otherPaid > 0 {
+                    Text(String(format: "其他付费出站 %.2f GiB（未计入免占池）", otherPaid))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                }
+            } else if let status = s.calibration_status, status == "waiting_24h_settlement" {
+                Text("已记录太平洋零点锚点，等待 BigQuery 沉淀满 24 小时后自动校准")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            } else if let status = s.calibration_status, status == "waiting_billing_table" {
+                Text("已启用 BigQuery 导出配置，等待首轮账单表生成后自动校准")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
 
             HStack {
                 Text(String(format: "%.0fG 预警 · %.0fG 断代理 · 距计费月清零（太平洋时间 1 号）还剩 %.1f 天", s.warn_gib, s.limit_gib, s.days_until_utc_reset))
@@ -1296,74 +1380,145 @@ struct MonitorDashboardView: View {
         .background(color.opacity(0.1), in: Capsule())
     }
 
+    private func formatCurrency(_ value: Double, currency: String) -> String {
+        let cur = currency.isEmpty ? "USD" : currency.uppercased()
+        if cur == "JPY" {
+            return String(format: "¥%.0f", value)
+        }
+        if cur == "USD" {
+            return String(format: "$%.2f", value)
+        }
+        return String(format: "%.2f %@", value, cur)
+    }
+
+    private func syncHHMM(_ iso: String?) -> String {
+        guard let iso, !iso.isEmpty else { return "--:--" }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = f.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        guard let date else { return "--:--" }
+        let out = DateFormatter()
+        out.dateFormat = "HH:mm"
+        return out.string(from: date)
+    }
+
     private func billingCard(_ s: VPSStatus) -> some View {
-        cardBox {
+        let useBQ = s.billing_source == "bigquery" && s.billing_gross_cost != nil
+        return cardBox {
             HStack {
-                Text("本月账单精算 & 免费红线")
+                Text(useBQ ? "官方真实账单" : "本月账单精算 & 免费红线")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("SKU 分项")
+                Text(useBQ ? "校准于 \(syncHHMM(s.billing_synced_at))" : "SKU 粗估")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
 
-            let instanceKnown = s.vm_status != "UNKNOWN"
-            let computeFree = instanceKnown && s.free_region_ok && s.machine_type == "e2-micro" && s.provisioning_model == "STANDARD"
-            let diskTypes = s.disk_type.split(separator: ",")
-            let diskKnown = s.disks_ok == true && s.disk_size_gb != nil && !diskTypes.isEmpty
-            let diskFree = diskKnown &&
-                diskTypes.allSatisfy { $0 == "pd-standard" } && (s.disk_size_gb ?? 999) <= 30
-            let addrKnown = s.addr_ok ?? s.addr_snap_ok ?? false
+            if useBQ {
+                let cur = s.billing_currency ?? "USD"
+                let gross = s.billing_gross_cost ?? 0.0
+                let freeCredit = s.billing_free_tier_credit ?? 0.0
+                let promoCredit = s.billing_promotion_credit ?? 0.0
+                let otherCredit = s.billing_other_credit ?? 0.0
+                let net = s.billing_net_cost ?? 0.0
 
-            VStack(spacing: 5) {
-                billRow(
-                    "算力 (\(s.machine_type) · \(s.region))",
-                    !instanceKnown ? "查询失败 --" : (computeFree ? "$0.00（永久免费）" : "按小时计费（\(s.provisioning_model)）"),
-                    good: computeFree
-                )
-                billRow(
-                    "硬盘 (\(s.disk_size_gb.map(String.init) ?? "--")GB \(s.disk_type))",
-                    !diskKnown ? "查询失败 --" : (diskFree ? "$0.00（永久免费）" : "注意超额或类型不符"),
-                    good: diskFree
-                )
-                let traffic = trafficMeta(s)
-                billRow(
-                    traffic.title,
-                    s.overage_usd.map { String(format: "$%.2f", $0) } ?? "--",
-                    good: traffic.good
-                )
-                billRow(
-                    "公网 IP（in-use $0.005/时）",
-                    s.est_ip_usd_so_far != nil && s.est_ip_usd_full_month != nil
-                        ? String(format: "已计 $%.2f · 满月 $%.2f", s.est_ip_usd_so_far ?? 0, s.est_ip_usd_full_month ?? 0)
-                        : "查询失败 --",
-                    good: s.est_ip_usd_so_far != nil && s.est_ip_usd_full_month != nil
-                )
-                billRow(
-                    "闲置静态 IP（$0.01/时）",
-                    addrKnown && s.est_unused_ip_usd_so_far != nil && s.est_unused_ip_usd_full_month != nil
-                        ? String(format: "已计 $%.2f · 满月 $%.2f", s.est_unused_ip_usd_so_far ?? 0, s.est_unused_ip_usd_full_month ?? 0)
-                        : "查询失败 --",
-                    good: addrKnown && (s.est_unused_ip_usd_full_month ?? 1) == 0
-                )
+                VStack(spacing: 5) {
+                    billRow("毛费用（未抵扣）", formatCurrency(gross, currency: cur), good: gross == 0)
+                    billRow("免费层命中（FREE_TIER）", formatCurrency(freeCredit, currency: cur), good: true)
+                    billRow("赠金命中（PROMOTION）", formatCurrency(promoCredit, currency: cur), good: true)
+                    if abs(otherCredit) > 1e-6 {
+                        billRow("其他折扣 / 抵扣", formatCurrency(otherCredit, currency: cur), good: true)
+                    }
+                    if let items = s.billing_sku_items, !items.isEmpty {
+                        Divider().padding(.vertical, 1)
+                        ForEach(items.prefix(5)) { item in
+                            let desc = item.description ?? item.sku_id ?? "SKU"
+                            let label = item.tag == "ipv4" ? "IPv4 · \(desc)" : desc
+                            billRow(label, formatCurrency(item.net_cost ?? 0, currency: item.currency ?? cur), good: (item.net_cost ?? 0) <= 0.0001)
+                        }
+                    }
+                }
+
+                Divider().padding(.vertical, 2)
+
+                HStack {
+                    Text("现金净实付")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text(formatCurrency(net, currency: cur))
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(net <= 0.0001 ? Color.green : Color.orange)
+                }
+
+                Text("数据来源：BigQuery Billing Export。账期备注：\(s.credit_note.isEmpty ? "若账户有月度赠金可抵扣" : s.credit_note)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            } else {
+                let instanceKnown = s.vm_status != "UNKNOWN"
+                let computeFree = instanceKnown && s.free_region_ok && s.machine_type == "e2-micro" && s.provisioning_model == "STANDARD"
+                let diskTypes = s.disk_type.split(separator: ",")
+                let diskKnown = s.disks_ok == true && s.disk_size_gb != nil && !diskTypes.isEmpty
+                let diskFree = diskKnown &&
+                    diskTypes.allSatisfy { $0 == "pd-standard" } && (s.disk_size_gb ?? 999) <= 30
+                let addrKnown = s.addr_ok ?? s.addr_snap_ok ?? false
+
+                VStack(spacing: 5) {
+                    billRow(
+                        "算力 (\(s.machine_type) · \(s.region))",
+                        !instanceKnown ? "查询失败 --" : (computeFree ? "$0.00（永久免费）" : "按小时计费（\(s.provisioning_model)）"),
+                        good: computeFree
+                    )
+                    billRow(
+                        "硬盘 (\(s.disk_size_gb.map(String.init) ?? "--")GB \(s.disk_type))",
+                        !diskKnown ? "查询失败 --" : (diskFree ? "$0.00（永久免费）" : "注意超额或类型不符"),
+                        good: diskFree
+                    )
+                    let traffic = trafficMeta(s)
+                    billRow(
+                        traffic.title,
+                        s.overage_usd.map { String(format: "$%.2f", $0) } ?? "--",
+                        good: traffic.good
+                    )
+                    billRow(
+                        "公网 IP（in-use $0.005/时）",
+                        s.est_ip_usd_so_far != nil && s.est_ip_usd_full_month != nil
+                            ? String(format: "已计 $%.2f · 满月 $%.2f", s.est_ip_usd_so_far ?? 0, s.est_ip_usd_full_month ?? 0)
+                            : "查询失败 --",
+                        good: s.est_ip_usd_so_far != nil && s.est_ip_usd_full_month != nil
+                    )
+                    billRow(
+                        "闲置静态 IP（$0.01/时）",
+                        addrKnown && s.est_unused_ip_usd_so_far != nil && s.est_unused_ip_usd_full_month != nil
+                            ? String(format: "已计 $%.2f · 满月 $%.2f", s.est_unused_ip_usd_so_far ?? 0, s.est_unused_ip_usd_full_month ?? 0)
+                            : "查询失败 --",
+                        good: addrKnown && (s.est_unused_ip_usd_full_month ?? 1) == 0
+                    )
+                }
+
+                Divider().padding(.vertical, 2)
+
+                HStack {
+                    Text("当月已计粗估（各已计分项相加）")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text(s.est_total_gross_usd.map { String(format: "约 $%.2f", $0) } ?? "估算不完整 --")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(s.est_total_gross_usd == 0 ? Color.green : Color.orange)
+                }
+
+                let bqHint: String = {
+                    if s.billing_status == "table_not_ready" { return " · BigQuery 账单表待首次生成，当前自动回退粗估" }
+                    if s.billing_status == "permission_denied" { return " · BigQuery 权限不足，当前回退粗估" }
+                    if s.billing_status == "error", let err = s.billing_error, !err.isEmpty { return " · BigQuery 查询失败，已回退粗估" }
+                    return ""
+                }()
+                Text("估算不含免费算力/磁盘，流量与 IPv4 单价为公开估算，实际以 Billing 为准\(bqHint)。账期：\(s.credit_note.isEmpty ? "若账户有月度赠金可抵扣" : s.credit_note)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
             }
-
-            Divider().padding(.vertical, 2)
-
-            HStack {
-                Text("当月已计粗估（各已计分项相加）")
-                    .font(.system(size: 11, weight: .semibold))
-                Spacer()
-                Text(s.est_total_gross_usd.map { String(format: "约 $%.2f", $0) } ?? "估算不完整 --")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(s.est_total_gross_usd == 0 ? Color.green : Color.orange)
-            }
-
-            Text("估算不含免费算力/磁盘，流量与 IPv4 单价为公开估算，实际以 Billing 为准。账期：\(s.credit_note.isEmpty ? "若账户有月度赠金可抵扣" : s.credit_note)")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .lineLimit(3)
         }
     }
 
@@ -1600,7 +1755,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             btn.title = "⏸ 已停机"
             return
         }
-        guard let used = s.used_gib else {
+        let displayUsed = s.calibration_active == true ? (s.calibrated_pool_used_gib ?? s.used_gib) : s.used_gib
+        guard let used = displayUsed else {
             btn.title = String(format: "⚠️ --/%.0fG", s.limit_gib)
             return
         }
