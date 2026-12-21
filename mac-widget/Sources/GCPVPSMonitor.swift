@@ -513,6 +513,7 @@ final class MonitorStore: ObservableObject {
     @Published var isOpeningPanel: Bool = false
 
     private var refreshTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
     private var tunnelProcess: ManagedChildProcess?
     private var tunnelStderrPipe: Pipe?
     private var tunnelStderrTail: BoundedDataTail?
@@ -526,6 +527,23 @@ final class MonitorStore: ObservableObject {
     init() {
         loadCache()
         startAutoRefresh()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                    self?.refresh(manual: false)
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 
     func loadCache() {
@@ -1071,41 +1089,60 @@ final class MonitorStore: ObservableObject {
 
 struct MonitorDashboardView: View {
     @ObservedObject var store: MonitorStore
+    @State private var showErrorDetails: Bool = false
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 11) {
+        VStack(spacing: 0) {
+            // Pinned header stays visible regardless of error/alert height.
+            VStack(spacing: 8) {
                 headerView
-
                 if let feedback = store.refreshFeedback {
                     refreshFeedbackBar(text: feedback, isRefreshing: store.isRefreshing)
                 }
-
-                if let s = store.status {
-                    if !s.alerts.isEmpty {
-                        alertBanner(alerts: s.alerts)
-                    }
-                    if !s.errors.isEmpty {
-                        errorBanner(errors: s.errors)
-                    }
-                    trafficCard(s)
-                    billingCard(s)
-                    guardrailGrid(s)
-                    actionsCard(s)
-                    footerView(s)
-                } else {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("正在拉取谷歌云与服务器实时数据...")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 240)
-                }
             }
-            .padding(14)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 11) {
+                    if let s = store.status {
+                        if !s.alerts.isEmpty {
+                            alertBanner(alerts: s.alerts)
+                        }
+                        if !s.errors.isEmpty {
+                            errorBanner(errors: s.errors)
+                        }
+                        trafficCard(s)
+                        billingCard(s)
+                        guardrailGrid(s)
+                        actionsCard(s)
+                    } else {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在拉取谷歌云与服务器实时数据...")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 240)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let s = store.status {
+                Divider()
+                footerView(s)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+            }
         }
-        .frame(width: 376)
+        .frame(width: 380)
+        .frame(maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor).opacity(store.isPinned ? 0.96 : 1.0))
     }
 
@@ -1230,13 +1267,60 @@ struct MonitorDashboardView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.red.opacity(0.35), lineWidth: 1))
     }
 
+    private func summarizeError(_ raw: String) -> String {
+        if raw.contains("NameResolutionError") || raw.contains("Failed to resolve") || raw.contains("Temporary failure in name resolution") {
+            return "网络或 DNS 暂不可达，联网恢复后点击右上角 ↻ 刷新"
+        }
+        if raw.contains("There was a problem refreshing your current auth tokens") || raw.contains("Reauthentication") || raw.contains("gcloud auth login") {
+            return "Google Cloud 凭据刷新失败（可能是断网或登录过期），恢复网络后点 ↻ 重试"
+        }
+        if raw.localizedCaseInsensitiveContains("timed out") {
+            return "采集超时，请检查网络或代理后点击 ↻ 重试"
+        }
+        let firstLine = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? raw
+        return firstLine.count > 90 ? String(firstLine.prefix(90)) + "…" : firstLine
+    }
+
     private func errorBanner(errors: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(errors, id: \.self) { item in
+        var uniqueSummaries: [String] = []
+        for raw in errors {
+            let summary = summarizeError(raw)
+            if !uniqueSummaries.contains(summary) {
+                uniqueSummaries.append(summary)
+            }
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(uniqueSummaries, id: \.self) { item in
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "xmark.octagon.fill").font(.system(size: 11))
-                    Text(item).font(.system(size: 10, design: .monospaced))
+                    Text(item)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(2)
                 }
+            }
+
+            Button {
+                showErrorDetails.toggle()
+            } label: {
+                Text(showErrorDetails ? "收起详情" : "展开原始报错（\(errors.count) 条）")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.orange)
+            }
+            .buttonStyle(.plain)
+
+            if showErrorDetails {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(errors.enumerated()), id: \.offset) { _, raw in
+                        Text(raw)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.leading, 8)
+                .padding(.top, 2)
             }
         }
         .foregroundStyle(Color.orange)
@@ -1701,6 +1785,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         app.run()
     }
 
+    private func preferredContentHeight() -> CGFloat {
+        let screenH = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
+        return min(620, max(440, floor(screenH - 90)))
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
@@ -1712,8 +1801,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let pop = NSPopover()
         pop.behavior = .transient
         let popHC = NSHostingController(rootView: MonitorDashboardView(store: store))
-        popHC.sizingOptions = .preferredContentSize
+        popHC.sizingOptions = []
         pop.contentViewController = popHC
+        pop.contentSize = NSSize(width: 380, height: preferredContentHeight())
         self.popover = pop
 
         store.onStatusChange = { [weak self] in
@@ -1778,6 +1868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            popover.contentSize = NSSize(width: 380, height: preferredContentHeight())
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -1794,12 +1885,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showFloatingPanel() {
         if floatingPanel == nil {
+            let panelHeight = preferredContentHeight()
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 376, height: 610),
-                styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
+                contentRect: NSRect(x: 0, y: 0, width: 380, height: panelHeight),
+                styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
+            panel.minSize = NSSize(width: 380, height: 420)
+            panel.maxSize = NSSize(width: 380, height: 860)
             panel.titleVisibility = .hidden
             panel.titlebarAppearsTransparent = true
             panel.isMovableByWindowBackground = true
@@ -1809,7 +1903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.hidesOnDeactivate = false
             panel.delegate = self
             let panelHC = NSHostingController(rootView: MonitorDashboardView(store: store))
-            panelHC.sizingOptions = .preferredContentSize
+            panelHC.sizingOptions = []
             panel.contentViewController = panelHC
 
             let savedOrigin = UserDefaults.standard.string(forKey: "GCPVPSMonitor.panelOrigin").map(NSPointFromString)
