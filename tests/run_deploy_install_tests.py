@@ -409,6 +409,34 @@ def test_deploy_preserves_billing_and_calibration_keys() -> None:
         assert r_bad_ratio.returncode != 0 and "GUARD_CALIBRATION_MAX_EXEMPT_RATIO" in r_bad_ratio.stderr, r_bad_ratio.stderr
 
 
+def test_vps_network_tuning_defaults() -> None:
+    setup_text = (ROOT / "vps" / "setup_vps.sh").read_text()
+    for line in (
+        "net.ipv4.tcp_keepalive_time=60",
+        "net.ipv4.tcp_keepalive_intvl=15",
+        "net.ipv4.tcp_keepalive_probes=5",
+        "net.ipv4.tcp_mtu_probing=1",
+        "net.ipv4.tcp_slow_start_after_idle=0",
+        "net.core.rmem_max=8388608",
+        "net.core.wmem_max=8388608",
+        "net.ipv4.tcp_rmem=4096 131072 8388608",
+        "net.ipv4.tcp_wmem=4096 131072 8388608",
+    ):
+        assert line in setup_text, f"missing sysctl tuning line: {line}"
+    assert "apt-daily.timer|20:00:00" in setup_text
+    assert "apt-daily-upgrade.timer|20:30:00" in setup_text
+    assert "man-db.timer|20:45:00" in setup_text
+    assert "/etc/systemd/system/${TIMER_NAME}.d" in setup_text and "OnCalendar=\n" in setup_text
+    assert "RandomizedDelaySec=15m" in setup_text
+
+    install_text = INSTALL.read_text()
+    assert re.search(
+        r"sockopt:\s*\{\s*tcpKeepAliveIdle:\s*60,\s*tcpKeepAliveInterval:\s*15\s*\}",
+        install_text,
+        flags=re.S,
+    ), "missing Xray sockopt keepalive settings in install_3xui.sh"
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

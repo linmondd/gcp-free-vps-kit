@@ -458,6 +458,10 @@ PAYLOAD="$(
       tcpSettings: {
         acceptProxyProtocol: false,
         header: { type: "none" }
+      },
+      sockopt: {
+        tcpKeepAliveIdle: 60,
+        tcpKeepAliveInterval: 15
       }
     },
     sniffing: {

@@ -49,11 +49,20 @@ if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab; then
   echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
-echo "=== [2/5] Configure BBR + Swappiness ==="
+echo "=== [2/5] Configure BBR + TCP stability + Swappiness ==="
 cat <<'EOF' > /etc/sysctl.d/99-swap-bbr.conf
 vm.swappiness=10
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_keepalive_time=60
+net.ipv4.tcp_keepalive_intvl=15
+net.ipv4.tcp_keepalive_probes=5
+net.ipv4.tcp_mtu_probing=1
+net.ipv4.tcp_slow_start_after_idle=0
+net.core.rmem_max=8388608
+net.core.wmem_max=8388608
+net.ipv4.tcp_rmem=4096 131072 8388608
+net.ipv4.tcp_wmem=4096 131072 8388608
 EOF
 chmod 644 /etc/sysctl.d/99-swap-bbr.conf
 sysctl --system >/dev/null
@@ -73,6 +82,37 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -o DPkg::Lock::Timeout=120 update -qq
 apt-get -o DPkg::Lock::Timeout=120 install -y -qq curl tar jq util-linux openssl ca-certificates unattended-upgrades nftables iproute2 python3
 dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
+
+# Schedule daily apt/man-db maintenance off-peak (04:00-04:45 Beijing / 20:00-20:45 UTC).
+UPDATED_TIMERS=()
+for TIMER_SPEC in \
+  "apt-daily.timer|20:00:00" \
+  "apt-daily-upgrade.timer|20:30:00" \
+  "man-db.timer|20:45:00"
+do
+  TIMER_NAME="${TIMER_SPEC%%|*}"
+  TIMER_UTC="${TIMER_SPEC#*|}"
+  if [ -f "/lib/systemd/system/${TIMER_NAME}" ] || [ -f "/usr/lib/systemd/system/${TIMER_NAME}" ]; then
+    DROPIN_DIR="/etc/systemd/system/${TIMER_NAME}.d"
+    mkdir -p "$DROPIN_DIR"
+    cat <<EOF > "${DROPIN_DIR}/override.conf"
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* ${TIMER_UTC} UTC
+RandomizedDelaySec=15m
+EOF
+    chmod 644 "${DROPIN_DIR}/override.conf"
+    UPDATED_TIMERS+=("$TIMER_NAME")
+  fi
+done
+if [ "${#UPDATED_TIMERS[@]}" -gt 0 ]; then
+  systemctl daemon-reload
+  for TIMER_NAME in "${UPDATED_TIMERS[@]}"; do
+    if systemctl is-active --quiet "$TIMER_NAME" || systemctl is-enabled --quiet "$TIMER_NAME"; then
+      systemctl restart "$TIMER_NAME"
+    fi
+  done
+fi
 
 echo "=== [5/5] Harden SSH (after verifying user ${SSH_USER} and authorized_keys) ==="
 AUTH_KEYS="/home/${SSH_USER}/.ssh/authorized_keys"
@@ -106,4 +146,4 @@ systemctl reload ssh || systemctl reload sshd
 
 echo "=== setup_vps.sh completed ==="
 free -h
-sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc vm.swappiness
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc vm.swappiness net.ipv4.tcp_keepalive_time net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle
