@@ -1361,7 +1361,7 @@ def main() -> int:
         "billing_ipv4_billed": billing_summary.get("ipv4_billed") if billing_source == "bigquery" else None,
         "billing_max_usage_end_time": billing_summary.get("max_usage_end_time", "") if billing_source == "bigquery" else "",
         "billing_max_export_time": billing_summary.get("max_export_time", "") if billing_source == "bigquery" else "",
-        "billing_sku_items": (billing_summary.get("sku_items") or [])[:12] if billing_source == "bigquery" else [],
+        "billing_sku_items": (billing_summary.get("sku_items") or [])[:30] if billing_source == "bigquery" else [],
         "calibration_mode": cal_mode,
         "calibration_max_exempt_ratio": cal_max_ratio,
         "calibration_active": calibration_active,

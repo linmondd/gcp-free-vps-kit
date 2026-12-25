@@ -511,6 +511,7 @@ final class MonitorStore: ObservableObject {
     @Published var isPinned: Bool = UserDefaults.standard.bool(forKey: "GCPVPSMonitor.isPinned")
     @Published var isMutatingVM: Bool = false
     @Published var isOpeningPanel: Bool = false
+    @Published var openTrigger: Int = 0
 
     private var refreshTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -1085,11 +1086,26 @@ final class MonitorStore: ObservableObject {
     }
 }
 
+// MARK: - Billing Display Grouping
+
+private struct BillingCategoryRow: Identifiable {
+    let id: String
+    let order: Int
+    let title: String
+    let subtitle: String
+    let afterFree: Double
+    let currency: String
+}
+
 // MARK: - SwiftUI Views
 
 struct MonitorDashboardView: View {
     @ObservedObject var store: MonitorStore
     @State private var showErrorDetails: Bool = false
+    @State private var showBillingBreakdown: Bool = false
+    @State private var showRawSKUs: Bool = false
+    @State private var showGuardrailDetails: Bool = false
+    @State private var copiedIP: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1106,33 +1122,45 @@ struct MonitorDashboardView: View {
 
             Divider()
 
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 11) {
-                    if let s = store.status {
-                        if !s.alerts.isEmpty {
-                            alertBanner(alerts: s.alerts)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 10) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("dashboard-top")
+                        if let s = store.status {
+                            if !s.alerts.isEmpty {
+                                alertBanner(alerts: s.alerts)
+                            }
+                            if !s.errors.isEmpty {
+                                errorBanner(errors: s.errors)
+                            }
+                            trafficCard(s)
+                            billingCard(s)
+                            guardrailGrid(s)
+                            actionsCard(s)
+                        } else {
+                            VStack(spacing: 10) {
+                                ProgressView()
+                                Text("正在拉取云端与节点实时数据...")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 240)
                         }
-                        if !s.errors.isEmpty {
-                            errorBanner(errors: s.errors)
-                        }
-                        trafficCard(s)
-                        billingCard(s)
-                        guardrailGrid(s)
-                        actionsCard(s)
-                    } else {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                            Text("正在拉取谷歌云与服务器实时数据...")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 240)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .clipped()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onAppear {
+                    proxy.scrollTo("dashboard-top", anchor: .top)
+                }
+                .onChange(of: store.openTrigger) { _, _ in
+                    proxy.scrollTo("dashboard-top", anchor: .top)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let s = store.status {
                 Divider()
@@ -1141,22 +1169,86 @@ struct MonitorDashboardView: View {
                     .padding(.vertical, 8)
             }
         }
-        .frame(width: 380)
+        .frame(width: 388)
         .frame(maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor).opacity(store.isPinned ? 0.96 : 1.0))
     }
 
+    private func friendlyRegionName(_ region: String) -> String {
+        switch region {
+        case "us-west1": return "美西俄勒冈"
+        case "us-central1": return "美中爱荷华"
+        case "us-east1": return "美东南卡"
+        case "asia-east1": return "中国台湾"
+        case "asia-northeast1": return "日本东京"
+        case "asia-northeast2": return "日本大阪"
+        case "asia-northeast3": return "韩国首尔"
+        default: return region.isEmpty ? "未知区域" : region
+        }
+    }
+
+    private func copyIPAddress(_ ip: String) {
+        guard !ip.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(ip, forType: .string)
+        copiedIP = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            copiedIP = false
+        }
+    }
+
     private var headerView: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("GCP 免费 VPS 监控")
+            VStack(alignment: .leading, spacing: 3) {
+                Text("免费云节点监控")
                     .font(.system(size: 14, weight: .semibold))
-                Text(store.status.map {
-                    if $0.vm_status == "UNKNOWN" { return "状态未知" }
-                    return $0.external_ip.isEmpty ? "无公网 IP" : $0.external_ip
-                } ?? "等待初始化")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                if let s = store.status {
+                    HStack(spacing: 6) {
+                        if s.vm_status == "UNKNOWN" {
+                            Text("状态未知")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(friendlyRegionName(s.region))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            if ["TERMINATED", "STOPPED", "STOPPING", "SUSPENDED"].contains(s.vm_status) {
+                                Text("· 已关机")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            } else if !s.external_ip.isEmpty {
+                                Button {
+                                    copyIPAddress(s.external_ip)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: copiedIP ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 9, weight: .medium))
+                                        Text(copiedIP ? "已复制" : "复制 IP")
+                                            .font(.system(size: 10, weight: .medium))
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        (copiedIP ? Color.green : Color.secondary).opacity(0.13),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(copiedIP ? Color.green : Color.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击复制节点公网 IP（不在主界面明文显示，截图更安心）")
+                            } else {
+                                Text("· 无公网 IP")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } else {
+                    Text("等待初始化")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer()
@@ -1171,8 +1263,8 @@ struct MonitorDashboardView: View {
                 Image(systemName: store.isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 12))
                     .foregroundStyle(store.isPinned ? Color.accentColor : Color.secondary)
-                    .frame(width: 26, height: 26)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    .frame(width: 28, height: 28)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
             .help(store.isPinned ? "取消桌面悬浮固定" : "钉在桌面做悬浮小组件")
@@ -1188,12 +1280,12 @@ struct MonitorDashboardView: View {
                             .font(.system(size: 12, weight: .medium))
                     }
                 }
-                .frame(width: 26, height: 26)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                .frame(width: 28, height: 28)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
             .disabled(store.isRefreshing)
-            .help("立即刷新实时状态")
+            .help("立即刷新状态并同步官方账单")
         }
     }
 
@@ -1225,19 +1317,23 @@ struct MonitorDashboardView: View {
         let stopped = ["TERMINATED", "STOPPED", "STOPPING", "SUSPENDED"].contains(s.vm_status)
         let critical = s.tripped == 1 || stopped
         let unknown = s.status == "unknown" || s.vm_status == "UNKNOWN" || s.used_gib == nil
+        let displayUsed = s.calibration_active == true ? (s.calibrated_pool_used_gib ?? s.used_gib) : s.used_gib
+        let nearLimit = s.warned == 1 || (displayUsed.map { s.warn_gib > 0 && $0 >= s.warn_gib } ?? false)
         let label: String
         if mismatch {
             label = "熔断失配"
         } else if tripUnknown {
-            label = "熔断待确认"
+            label = "断流待确认"
         } else if s.tripped == 1 {
-            label = "已熔断"
+            label = "已自动断流"
         } else if stopped {
-            label = "已停机"
+            label = "已关机"
         } else if unknown {
             label = "状态未知"
+        } else if nearLimit {
+            label = "接近上限"
         } else if s.health_ok {
-            label = "运行中 · 红线正常"
+            label = "正常运行"
         } else {
             label = "需要留意"
         }
@@ -1334,86 +1430,113 @@ struct MonitorDashboardView: View {
         let displayUsed = calActive ? (s.calibrated_pool_used_gib ?? s.used_gib) : s.used_gib
         let rawUsed = s.raw_nic_used_gib ?? s.used_gib
         let ratio = displayUsed.map { s.limit_gib > 0 ? min(1.0, max(0.0, $0 / s.limit_gib)) : 0.0 } ?? 0.0
+        let warnRatio = s.limit_gib > 0 ? min(1.0, max(0.0, s.warn_gib / s.limit_gib)) : 0.95
         let isWarn = s.warned == 1 || (displayUsed.map { s.warn_gib > 0 && $0 >= s.warn_gib } ?? false)
         let tripConfirmed = s.tripped == 1 && s.xui_active != nil
         let barColor: Color = displayUsed == nil ? .gray : (tripConfirmed || ratio >= 1.0 ? .red : (s.tripped == 1 || isWarn ? .orange : .green))
+        let daysStr = String(format: "%.1f", s.days_until_utc_reset)
 
         return cardBox {
-            HStack(alignment: .firstTextBaseline) {
-                Text(calActive ? "本月占 200G 免费池（已校准）" : "本月出站流量油表")
+            HStack(spacing: 6) {
+                Text("本月免费流量")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
+                if calActive {
+                    Text("官方已校准")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.green)
+                }
                 Spacer()
-                Text(s.month_utc)
-                    .font(.system(size: 10, design: .monospaced))
+                Text("\(s.month_utc) · 剩 \(daysStr) 天重置")
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+                    .help("按 Google Cloud 太平洋时间每月 1 号自动清零")
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+            HStack(alignment: .lastTextBaseline, spacing: 5) {
                 Text(displayUsed.map { String(format: "%.1f", $0) } ?? "--")
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
                     .monospacedDigit()
-                Text(String(format: "/ %.0f GiB 断代理线", s.limit_gib))
+                Text(String(format: "GB / %.0f GB", s.limit_gib))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(displayUsed == nil ? "--" : String(format: "%.1f%%", ratio * 100))
-                    .font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(barColor)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(displayUsed.map { String(format: "剩余 %.1f GB", max(0.0, s.limit_gib - $0)) } ?? "剩余 --")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                    Text(displayUsed == nil ? "--" : String(format: "已用 %.1f%%", ratio * 100))
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(barColor)
+                }
             }
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 4)
+                    RoundedRectangle(cornerRadius: 5)
                         .fill(Color.secondary.opacity(0.16))
-                    RoundedRectangle(cornerRadius: 4)
+                    RoundedRectangle(cornerRadius: 5)
                         .fill(barColor)
-                        .frame(width: displayUsed == nil ? 0 : max(4, geo.size.width * ratio))
+                        .frame(width: displayUsed == nil ? 0 : max(6, geo.size.width * ratio))
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.28))
+                        .frame(width: 1.5, height: 10)
+                        .offset(x: max(0, geo.size.width * warnRatio - 0.75))
                 }
             }
-            .frame(height: 8)
+            .frame(height: 10)
+            .help(String(format: "竖线位置为预警线（%.0f GB），满 %.0f GB 自动断流", s.warn_gib, s.limit_gib))
 
             if calActive {
                 let exemptVal = s.exempt_hit_gib ?? 0.0
                 let rawVal = rawUsed ?? 0.0
                 let cutoff = s.calibration_cutoff_date ?? ""
-                let capNote = s.calibration_capped == true ? "（已达放宽安全帽）" : ""
-                Text(String(format: "免占池命中 %.1f GiB（不占上限）%@ · 网卡总出站 %.1f GiB · 校准基线 %@", exemptVal, capNote, rawVal, cutoff))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
                 if let shared = s.shared_extra_gib, shared > 0 {
-                    Text(String(format: "跨机共享池额外消耗 %.2f GiB（已反向收紧额度）", shared))
-                        .font(.system(size: 10, weight: .medium))
+                    Text(String(format: "同账号他机共用 %.1f GB，已自动收紧安全额度（核准至 %@）", shared, cutoff))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.orange)
+                } else if exemptVal > 0 {
+                    let capNote = s.calibration_capped == true ? " · 已达安全上限" : ""
+                    Text(String(format: "已剔除 %.1f GB 免计费流量（总出站 %.1f GB · 核准至 %@）%@", exemptVal, rawVal, cutoff, capNote))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("已与官方账单核对一致（截至 \(cutoff)）")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                 }
                 if let otherPaid = s.other_paid_egress_gib, otherPaid > 0 {
-                    Text(String(format: "其他付费出站 %.2f GiB（未计入免占池）", otherPaid))
+                    Text(String(format: "另含 %.2f GB 非免费池流量（已单独剔除）", otherPaid))
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
                 }
             } else if let status = s.calibration_status, status == "waiting_24h_settlement" {
-                Text("已记录太平洋零点锚点，等待 BigQuery 沉淀满 24 小时后自动校准")
-                    .font(.system(size: 10))
+                Text("按服务器实时统计，官方账单满 24 小时后自动核准")
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             } else if let status = s.calibration_status, status == "waiting_billing_table" {
-                Text("已启用 BigQuery 导出配置，等待首轮账单表生成后自动校准")
-                    .font(.system(size: 10))
+                Text("按服务器实时统计，待官方账单表就绪后自动核准")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(String(format: "达 %.0f GB 提醒 · 满 %.0f GB 自动断流防扣费", s.warn_gib, s.limit_gib))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
 
-            HStack {
-                Text(String(format: "%.0fG 预警 · %.0fG 断代理 · 距计费月清零（太平洋时间 1 号）还剩 %.1f 天", s.warn_gib, s.limit_gib, s.days_until_utc_reset))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 let xui = xuiMeta(s)
                 miniPill(xui.title, active: s.xui_active, critical: xui.critical)
-                miniPill("双层守护", active: s.guard_active)
-                miniPill("流量状态", active: s.state_ok)
+                    .help("3X-UI 代理服务")
+                miniPill(s.guard_active == true ? "防超额守护中" : (s.guard_active == false ? "守护未运行" : "守护未知"), active: s.guard_active)
+                    .help("gcp-egress-guard 网卡守护")
+                miniPill(s.state_ok == true ? "统计正常" : (s.state_ok == false ? "统计异常" : "统计未知"), active: s.state_ok)
+                    .help("服务器流量计数状态")
             }
         }
     }
@@ -1423,22 +1546,28 @@ struct MonitorDashboardView: View {
             return ("熔断失配", true)
         }
         if s.tripped == 1 && s.xui_active == false {
-            return ("代理已熔断", true)
+            return ("已断流保护", true)
         }
         if s.tripped == 1 {
-            return ("熔断待确认", false)
+            return ("断流待确认", false)
         }
-        return ("3X-UI", false)
+        if s.xui_active == true {
+            return ("代理正常", false)
+        }
+        if s.xui_active == false {
+            return ("代理未运行", true)
+        }
+        return ("代理未知", false)
     }
 
     private func trafficMeta(_ s: VPSStatus) -> (title: String, good: Bool) {
         switch s.network_tier {
         case "PREMIUM":
-            return ("Premium 流量（估算 $0.23/GiB，无免费池）", false)
+            return ("高速付费流量（无免费额度）", false)
         case "STANDARD":
-            return ("Standard 流量（200G 免费池，超额估算 $0.085/GiB）", s.overage_usd == 0)
+            return ("公网流量（标准免费层）", s.overage_usd == 0)
         case "NONE":
-            return ("无外网访问配置", true)
+            return ("无外网流量", true)
         default:
             return ("流量层级未知", false)
         }
@@ -1466,13 +1595,17 @@ struct MonitorDashboardView: View {
 
     private func formatCurrency(_ value: Double, currency: String) -> String {
         let cur = currency.isEmpty ? "USD" : currency.uppercased()
+        let threshold = cur == "JPY" ? 0.5 : 0.005
+        let normalized = abs(value) < threshold ? 0.0 : value
+        let neg = normalized < 0
+        let absVal = abs(normalized)
         if cur == "JPY" {
-            return String(format: "¥%.0f", value)
+            return String(format: "%@¥%.0f", neg ? "-" : "", absVal)
         }
         if cur == "USD" {
-            return String(format: "$%.2f", value)
+            return String(format: "%@$%.2f", neg ? "-" : "", absVal)
         }
-        return String(format: "%.2f %@", value, cur)
+        return String(format: "%@%.2f %@", neg ? "-" : "", absVal, cur)
     }
 
     private func syncHHMM(_ iso: String?) -> String {
@@ -1486,59 +1619,239 @@ struct MonitorDashboardView: View {
         return out.string(from: date)
     }
 
+    private func formatGB(_ gib: Double) -> String {
+        if gib >= 0.1 {
+            return String(format: "%.1f GB", gib)
+        }
+        if gib >= 0.001 {
+            return String(format: "%.2f GB", gib)
+        }
+        return "< 0.01 GB"
+    }
+
+    private func groupedBillingCategories(items: [BillingSKUItem], currency: String) -> [BillingCategoryRow] {
+        struct Acc {
+            var order: Int
+            var title: String
+            var gross: Double = 0
+            var free: Double = 0
+            var bytesGiB: Double = 0
+            var diskGBMonth: Double = 0
+            var itemCurrency: String
+        }
+        var buckets: [String: Acc] = [:]
+        for item in items {
+            let tag = item.tag ?? "other"
+            let meta: (order: Int, key: String, title: String)
+            switch tag {
+            case "compute": meta = (1, "compute", "服务器算力（CPU/内存）")
+            case "disk": meta = (2, "disk", "标准硬盘存储")
+            case "standard_egress": meta = (3, "standard_egress", "公网标准流量（出站）")
+            case "carrier_peering": meta = (4, "carrier_peering", "运营商对等流量")
+            case "ipv4": meta = (5, "ipv4", "公网 IPv4 地址")
+            case "premium_egress": meta = (6, "premium_egress", "高速付费流量（高价）")
+            default: meta = (7, "other", "其他基础网络")
+            }
+            var acc = buckets[meta.key] ?? Acc(order: meta.order, title: meta.title, itemCurrency: item.currency ?? currency)
+            acc.gross += item.gross_cost ?? 0
+            acc.free += item.free_tier_credit ?? 0
+            let pUnit = (item.pricing_unit ?? "").lowercased()
+            let uUnit = (item.usage_unit ?? "").lowercased()
+            if pUnit == "gibibyte" {
+                acc.bytesGiB += item.usage_pricing_amount ?? 0
+            } else if uUnit == "bytes" || uUnit == "byte" {
+                acc.bytesGiB += (item.usage_amount ?? 0) / 1073741824.0
+            } else if pUnit == "gibibyte month" {
+                acc.diskGBMonth += item.usage_pricing_amount ?? 0
+            }
+            buckets[meta.key] = acc
+        }
+        let threshold = currency.uppercased() == "JPY" ? 0.5 : 0.005
+        return buckets.map { key, acc in
+            let afterFree = max(0.0, acc.gross + acc.free)
+            let subtitle: String
+            switch key {
+            case "compute":
+                subtitle = afterFree <= threshold ? "永久免费额度内" : "按小时计费"
+            case "disk":
+                subtitle = acc.diskGBMonth > 0 ? String(format: "%.1f GB·月", acc.diskGBMonth) : "30 GB 免费额度内"
+            case "standard_egress":
+                subtitle = acc.bytesGiB > 0.005 ? "已出站 \(formatGB(acc.bytesGiB)) · 200 GB 免费" : "200 GB 免费额度内"
+            case "carrier_peering":
+                subtitle = acc.bytesGiB > 0.005 ? "约 \(formatGB(acc.bytesGiB)) · 运营商直连" : "少量直连流量"
+            case "ipv4":
+                subtitle = afterFree <= threshold ? "免费额度内" : "固定公网地址费"
+            case "premium_egress":
+                subtitle = acc.bytesGiB > 0.005 ? "约 \(formatGB(acc.bytesGiB)) · 高价层级" : "高速付费层级"
+            default:
+                subtitle = acc.bytesGiB > 0.005 ? "含入站/内网约 \(formatGB(acc.bytesGiB))" : "入站流量与内网同步"
+            }
+            return BillingCategoryRow(
+                id: key,
+                order: acc.order,
+                title: acc.title,
+                subtitle: subtitle,
+                afterFree: afterFree,
+                currency: acc.itemCurrency
+            )
+        }.sorted { $0.order < $1.order }
+    }
+
     private func billingCard(_ s: VPSStatus) -> some View {
         let useBQ = s.billing_source == "bigquery" && s.billing_gross_cost != nil
         return cardBox {
-            HStack {
-                Text(useBQ ? "官方真实账单" : "本月账单精算 & 免费红线")
+            HStack(spacing: 6) {
+                Text(useBQ ? "本月账单" : "本月费用估算")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
+                Text(useBQ ? "官方实账" : "按公开价粗估")
+                    .font(.system(size: 9, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background((useBQ ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
+                    .foregroundStyle(useBQ ? Color.green : Color.secondary)
                 Spacer()
-                Text(useBQ ? "校准于 \(syncHHMM(s.billing_synced_at))" : "SKU 粗估")
+                Text(useBQ ? "校准于 \(syncHHMM(s.billing_synced_at))" : "仅供参考")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
 
             if useBQ {
                 let cur = s.billing_currency ?? "USD"
+                let threshold = cur.uppercased() == "JPY" ? 0.5 : 0.005
                 let gross = s.billing_gross_cost ?? 0.0
                 let freeCredit = s.billing_free_tier_credit ?? 0.0
-                let promoCredit = s.billing_promotion_credit ?? 0.0
-                let otherCredit = s.billing_other_credit ?? 0.0
+                let promoAndOther = (s.billing_promotion_credit ?? 0.0) + (s.billing_other_credit ?? 0.0)
                 let net = s.billing_net_cost ?? 0.0
+                let isZeroNet = net <= threshold
+                let categories = groupedBillingCategories(items: s.billing_sku_items ?? [], currency: cur)
 
-                VStack(spacing: 5) {
-                    billRow("毛费用（未抵扣）", formatCurrency(gross, currency: cur), good: gross == 0)
-                    billRow("免费层命中（FREE_TIER）", formatCurrency(freeCredit, currency: cur), good: true)
-                    billRow("赠金命中（PROMOTION）", formatCurrency(promoCredit, currency: cur), good: true)
-                    if abs(otherCredit) > 1e-6 {
-                        billRow("其他折扣 / 抵扣", formatCurrency(otherCredit, currency: cur), good: true)
-                    }
-                    if let items = s.billing_sku_items, !items.isEmpty {
-                        Divider().padding(.vertical, 1)
-                        ForEach(items.prefix(5)) { item in
-                            let desc = item.description ?? item.sku_id ?? "SKU"
-                            let label = item.tag == "ipv4" ? "IPv4 · \(desc)" : desc
-                            billRow(label, formatCurrency(item.net_cost ?? 0, currency: item.currency ?? cur), good: (item.net_cost ?? 0) <= 0.0001)
-                        }
-                    }
-                }
-
-                Divider().padding(.vertical, 2)
-
-                HStack {
-                    Text("现金净实付")
-                        .font(.system(size: 11, weight: .semibold))
+                HStack(alignment: .center, spacing: 8) {
+                    Text("本月需自付")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
                     Spacer()
+                    if isZeroNet {
+                        Text("零现金支出")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.green)
+                    }
                     Text(formatCurrency(net, currency: cur))
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(net <= 0.0001 ? Color.green : Color.orange)
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isZeroNet ? Color.green : Color.orange)
                 }
 
-                Text("数据来源：BigQuery Billing Export。账期备注：\(s.credit_note.isEmpty ? "若账户有月度赠金可抵扣" : s.credit_note)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
+                HStack(spacing: 0) {
+                    summaryMetric("账面原价", formatCurrency(gross, currency: cur), tint: .primary)
+                    Divider().frame(height: 26)
+                    summaryMetric("免费已省", formatCurrency(freeCredit, currency: cur), tint: freeCredit < -threshold ? .green : .secondary)
+                    Divider().frame(height: 26)
+                    summaryMetric("赠金已抵", formatCurrency(promoAndOther, currency: cur), tint: promoAndOther < -threshold ? .green : .secondary)
+                }
+                .padding(.vertical, 7)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+
+                if !categories.isEmpty {
+                    Button {
+                        showBillingBreakdown.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(showBillingBreakdown ? "收起费用构成" : "查看费用构成（\(categories.count) 项）")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Image(systemName: showBillingBreakdown ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("算力 / 硬盘 / 流量")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+
+                    if showBillingBreakdown {
+                        VStack(spacing: 6) {
+                            ForEach(categories) { cat in
+                                HStack(alignment: .center, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(cat.title)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                        Text(cat.subtitle)
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if cat.afterFree <= threshold {
+                                        Text("已全免 · \(formatCurrency(0, currency: cat.currency))")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    } else if isZeroNet {
+                                        Text("赠金抵扣 · \(formatCurrency(cat.afterFree, currency: cat.currency))")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Text(formatCurrency(cat.afterFree, currency: cat.currency))
+                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                            }
+
+                            if let items = s.billing_sku_items, !items.isEmpty {
+                                Divider().padding(.vertical, 2)
+                                Button {
+                                    showRawSKUs.toggle()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(showRawSKUs ? "隐藏原始英文 SKU 明细" : "查看原始英文 SKU 明细")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                        Image(systemName: showRawSKUs ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 8))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+
+                                if showRawSKUs {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ForEach(items) { item in
+                                            let desc = item.description ?? item.sku_id ?? "SKU"
+                                            HStack(alignment: .top, spacing: 6) {
+                                                Text(desc)
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .textSelection(.enabled)
+                                                Spacer()
+                                                Text(formatCurrency(item.net_cost ?? 0, currency: item.currency ?? cur))
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .padding(7)
+                                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+
+                if !s.credit_note.isEmpty {
+                    Text("赠金备注：\(s.credit_note)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             } else {
                 let instanceKnown = s.vm_status != "UNKNOWN"
                 let computeFree = instanceKnown && s.free_region_ok && s.machine_type == "e2-micro" && s.provisioning_model == "STANDARD"
@@ -1548,62 +1861,75 @@ struct MonitorDashboardView: View {
                     diskTypes.allSatisfy { $0 == "pd-standard" } && (s.disk_size_gb ?? 999) <= 30
                 let addrKnown = s.addr_ok ?? s.addr_snap_ok ?? false
 
+                HStack(alignment: .center, spacing: 8) {
+                    Text("当月预计费用")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(s.est_total_gross_usd.map { String(format: "约 $%.2f", $0) } ?? "暂无法估算")
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(s.est_total_gross_usd == 0 ? Color.green : Color.orange)
+                }
+
                 VStack(spacing: 5) {
                     billRow(
-                        "算力 (\(s.machine_type) · \(s.region))",
-                        !instanceKnown ? "查询失败 --" : (computeFree ? "$0.00（永久免费）" : "按小时计费（\(s.provisioning_model)）"),
+                        "服务器算力（微型机）",
+                        !instanceKnown ? "暂不可用" : (computeFree ? "$0.00（免费）" : "按小时计费"),
                         good: computeFree
                     )
                     billRow(
-                        "硬盘 (\(s.disk_size_gb.map(String.init) ?? "--")GB \(s.disk_type))",
-                        !diskKnown ? "查询失败 --" : (diskFree ? "$0.00（永久免费）" : "注意超额或类型不符"),
+                        "标准硬盘存储",
+                        !diskKnown ? "暂不可用" : (diskFree ? "$0.00（免费）" : "注意超额"),
                         good: diskFree
                     )
                     let traffic = trafficMeta(s)
                     billRow(
                         traffic.title,
-                        s.overage_usd.map { String(format: "$%.2f", $0) } ?? "--",
+                        s.overage_usd.map { $0 <= 0.005 ? "$0.00" : String(format: "约 $%.2f", $0) } ?? "--",
                         good: traffic.good
                     )
                     billRow(
-                        "公网 IP（in-use $0.005/时）",
+                        "公网 IP 地址",
                         s.est_ip_usd_so_far != nil && s.est_ip_usd_full_month != nil
                             ? String(format: "已计 $%.2f · 满月 $%.2f", s.est_ip_usd_so_far ?? 0, s.est_ip_usd_full_month ?? 0)
-                            : "查询失败 --",
+                            : "暂不可用",
                         good: s.est_ip_usd_so_far != nil && s.est_ip_usd_full_month != nil
                     )
                     billRow(
-                        "闲置静态 IP（$0.01/时）",
+                        "闲置静态 IP",
                         addrKnown && s.est_unused_ip_usd_so_far != nil && s.est_unused_ip_usd_full_month != nil
-                            ? String(format: "已计 $%.2f · 满月 $%.2f", s.est_unused_ip_usd_so_far ?? 0, s.est_unused_ip_usd_full_month ?? 0)
-                            : "查询失败 --",
+                            ? ((s.est_unused_ip_usd_full_month ?? 0) <= 0 ? "无" : String(format: "已计 $%.2f", s.est_unused_ip_usd_so_far ?? 0))
+                            : "暂不可用",
                         good: addrKnown && (s.est_unused_ip_usd_full_month ?? 1) == 0
                     )
                 }
 
-                Divider().padding(.vertical, 2)
-
-                HStack {
-                    Text("当月已计粗估（各已计分项相加）")
-                        .font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    Text(s.est_total_gross_usd.map { String(format: "约 $%.2f", $0) } ?? "估算不完整 --")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(s.est_total_gross_usd == 0 ? Color.green : Color.orange)
-                }
-
                 let bqHint: String = {
-                    if s.billing_status == "table_not_ready" { return " · BigQuery 账单表待首次生成，当前自动回退粗估" }
-                    if s.billing_status == "permission_denied" { return " · BigQuery 权限不足，当前回退粗估" }
-                    if s.billing_status == "error", let err = s.billing_error, !err.isEmpty { return " · BigQuery 查询失败，已回退粗估" }
-                    return ""
+                    if s.billing_status == "table_not_ready" { return "官方账单表待首次生成，当前先按公开价粗估。" }
+                    if s.billing_status == "permission_denied" { return "暂缺账单读取权限，当前先按公开价粗估。" }
+                    if s.billing_status == "error", let err = s.billing_error, !err.isEmpty { return "账单同步失败，已回退公开价粗估。" }
+                    return "尚未开启官方实账同步，当前按公开价粗估。"
                 }()
-                Text("估算不含免费算力/磁盘，流量与 IPv4 单价为公开估算，实际以 Billing 为准\(bqHint)。账期：\(s.credit_note.isEmpty ? "若账户有月度赠金可抵扣" : s.credit_note)")
+                Text(s.credit_note.isEmpty ? bqHint : "\(bqHint)赠金备注：\(s.credit_note)")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                    .lineLimit(3)
+                    .lineLimit(2)
             }
         }
+    }
+
+    private func summaryMetric(_ title: String, _ value: String, tint: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(title)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func billRow(_ title: String, _ value: String, good: Bool) -> some View {
@@ -1611,62 +1937,115 @@ struct MonitorDashboardView: View {
             Text(title).font(.system(size: 11)).foregroundStyle(.primary)
             Spacer()
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(good ? Color.secondary : Color.orange)
         }
     }
 
     private func guardrailGrid(_ s: VPSStatus) -> some View {
-        cardBox {
-            Text("计费红线体检")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .help("不含防火墙/面板端口核查")
+        let diskTypes = s.disk_type.split(separator: ",")
+        let allStandardDisk = !diskTypes.isEmpty && diskTypes.allSatisfy { $0 == "pd-standard" }
+        let diskFree = s.disks_ok == true && s.disk_size_gb != nil && allStandardDisk && (s.disk_size_gb ?? 999) <= 30
+        let addrKnown = s.addr_ok ?? s.addr_snap_ok ?? false
+        let snapKnown = s.snap_ok ?? s.addr_snap_ok ?? false
 
-            let diskTypes = s.disk_type.split(separator: ",")
-            let diskFree = s.disks_ok == true && s.disk_size_gb != nil && !diskTypes.isEmpty &&
-                diskTypes.allSatisfy { $0 == "pd-standard" } && (s.disk_size_gb ?? 999) <= 30
-            let addrKnown = s.addr_ok ?? s.addr_snap_ok ?? false
-            let snapKnown = s.snap_ok ?? s.addr_snap_ok ?? false
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 7) {
-                tile(
-                    "机房规格",
-                    "\(s.zone) · \(s.machine_type) (\(s.provisioning_model))",
-                    ok: s.vm_status == "UNKNOWN" ? nil : (s.free_region_ok && s.machine_type == "e2-micro" && s.provisioning_model == "STANDARD")
-                )
-                tile("网络层级", s.network_tier,
-                     ok: s.vm_status == "UNKNOWN" ? nil : (s.network_tier == "STANDARD" || (s.vm_status != "RUNNING" && s.network_tier == "NONE")))
-                tile("静态 IP", addrKnown ? "\(s.static_ip_count) 在用 / \(s.unused_static_ip_count) 闲置" : "查询失败",
-                     ok: addrKnown ? s.unused_static_ip_count == 0 : nil)
-                tile("磁盘快照", "\(s.disk_size_gb.map(String.init) ?? "--")G \(s.disk_type) / \(snapKnown ? String(s.snapshot_count) : "--") 快照",
-                     ok: (!snapKnown || s.disks_ok != true) ? nil : (diskFree && s.snapshot_count == 0))
+        let vmOK: Bool? = s.vm_status == "UNKNOWN" ? nil : (s.free_region_ok && s.machine_type == "e2-micro" && s.provisioning_model == "STANDARD")
+        let tierOK: Bool? = s.vm_status == "UNKNOWN" ? nil : (s.network_tier == "STANDARD" || (s.vm_status != "RUNNING" && s.network_tier == "NONE"))
+        let addrOK: Bool? = addrKnown ? (s.unused_static_ip_count == 0) : nil
+        let snapDiskOK: Bool? = (!snapKnown || s.disks_ok != true) ? nil : (diskFree && s.snapshot_count == 0)
+
+        let allGuardrailsOK = (vmOK == true) && (tierOK == true) && (addrOK == true) && (snapDiskOK == true)
+        let expanded = showGuardrailDetails || !allGuardrailsOK
+
+        return cardBox {
+            Button {
+                showGuardrailDetails.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: allGuardrailsOK ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(allGuardrailsOK ? Color.green : Color.orange)
+                    Text("免费防扣费体检")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(allGuardrailsOK ? "4 项全部正常" : "需留意")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((allGuardrailsOK ? Color.green : Color.orange).opacity(0.13), in: Capsule())
+                        .foregroundStyle(allGuardrailsOK ? Color.green : Color.orange)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
+            .buttonStyle(.plain)
+            .help("核查区域/机型、网络层级、闲置 IP 与硬盘快照四项收费红线")
 
-            Text("内存 \(s.mem_used_mb.map(String.init) ?? "--")/\(s.mem_total_mb.map(String.init) ?? "--") MB · Swap \(s.swap_used_mb.map(String.init) ?? "--")/\(s.swap_total_mb.map(String.init) ?? "--") MB")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
+            if !expanded {
+                Text("\(friendlyRegionName(s.region)) · 免费微型机 · 标准流量层 · 无额外收费项")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 7) {
+                    tile(
+                        "机房与机型",
+                        "\(friendlyRegionName(s.region)) · 微型机\n\(s.zone) · \(s.machine_type)",
+                        ok: vmOK
+                    )
+                    tile(
+                        "网络层级",
+                        s.network_tier == "STANDARD" ? "标准免费层\n前 200 GB 出站免费" : s.network_tier,
+                        ok: tierOK
+                    )
+                    tile(
+                        "静态 IP",
+                        addrKnown ? "\(s.static_ip_count) 个在用 · \(s.unused_static_ip_count) 个闲置" : "查询失败",
+                        ok: addrOK
+                    )
+                    tile(
+                        "硬盘与快照",
+                        "\(s.disk_size_gb.map(String.init) ?? "--") GB \(allStandardDisk ? "标准盘" : s.disk_type) · \(snapKnown ? String(s.snapshot_count) : "--") 个快照",
+                        ok: snapDiskOK
+                    )
+                }
+
+                if let mu = s.mem_used_mb, let mt = s.mem_total_mb, mt > 0 {
+                    let pct = Int(round(Double(mu) / Double(mt) * 100))
+                    let swapText = s.swap_used_mb.map { "虚拟内存 \($0) MB" } ?? "虚拟内存 --"
+                    Text("服务器内存 \(pct)%（\(mu)/\(mt) MB）· \(swapText)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("服务器内存 --")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
     private func tile(_ title: String, _ value: String, ok: Bool?) -> some View {
-        let symbol = ok == nil ? "?" : (ok == true ? "✓" : "!")
+        let icon = ok == nil ? "questionmark.circle.fill" : (ok == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
         let color: Color = ok == nil ? .orange : (ok == true ? .green : .red)
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Text(symbol)
-                    .font(.system(size: 10, weight: .bold))
+                Image(systemName: icon)
+                    .font(.system(size: 10))
                     .foregroundStyle(color)
                 Text(title)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
             Text(value)
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(7)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(8)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -1691,13 +2070,13 @@ struct MonitorDashboardView: View {
             }
 
             HStack(spacing: 7) {
-                actionButton("📊 官方账单") {
+                actionButton("官方账单", systemImage: "doc.text.magnifyingglass") {
                     store.openURL(billingReportsURL)
                 }
-                actionButton("🎁 赠金明细") {
+                actionButton("赠金明细", systemImage: "gift") {
                     store.openURL(billingCreditsURL)
                 }
-                actionButton("☁️ 免费政策") {
+                actionButton("免费规则", systemImage: "icloud") {
                     store.openURL("https://cloud.google.com/free/docs/free-cloud-features#compute")
                 }
             }
@@ -1706,11 +2085,15 @@ struct MonitorDashboardView: View {
                 Button {
                     store.openPanelViaTunnel()
                 } label: {
-                    Text(store.isOpeningPanel ? "正在建立隧道..." : "🛠 打开 3X-UI 后台")
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    HStack(spacing: 5) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11))
+                        Text(store.isOpeningPanel ? "正在连接..." : "打开管理后台")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isOpeningPanel)
@@ -1718,13 +2101,18 @@ struct MonitorDashboardView: View {
                 Button {
                     store.confirmAndToggleVM()
                 } label: {
-                    let title = !canToggle ? "状态未知" : (canStop ? "🛑 应急关机" : "▶️ 启动服务器")
-                    Text(store.isMutatingVM ? "执行中..." : title)
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background((canStop ? Color.red : (canStart ? Color.green : Color.gray)).opacity(0.14))
-                        .foregroundStyle(canStop ? Color.red : (canStart ? Color.green : Color.gray))
+                    let title = !canToggle ? "状态未知" : (canStop ? "应急关机" : "启动服务器")
+                    let fg: Color = canStop ? .red : (canStart ? .green : .gray)
+                    HStack(spacing: 5) {
+                        Image(systemName: "power")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(store.isMutatingVM ? "执行中..." : title)
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(fg.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(fg)
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isMutatingVM || !canToggle)
@@ -1732,24 +2120,30 @@ struct MonitorDashboardView: View {
         }
     }
 
-    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func actionButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10.5))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
     }
 
     private func footerView(_ s: VPSStatus) -> some View {
-        HStack {
-            Text("更新：\(s.updated_at)（15分自动刷新）")
+        let shortTime = s.updated_at.count >= 16 ? String(s.updated_at.dropFirst(11).prefix(5)) : s.updated_at
+        return HStack {
+            Text("更新于 \(shortTime) · 每 15 分钟自动刷新")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+                .help("完整更新时间：\(s.updated_at)")
             Spacer()
-            Button("退出监控") {
+            Button("退出") {
                 store.cleanupTunnel()
                 NSApplication.shared.terminate(nil)
             }
@@ -1760,10 +2154,11 @@ struct MonitorDashboardView: View {
     }
 
     private func cardBox<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7, content: content)
+        VStack(alignment: .leading, spacing: 8, content: content)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11))
+            .padding(11)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.78), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.06), lineWidth: 1))
     }
 }
 
@@ -1787,7 +2182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func preferredContentHeight() -> CGFloat {
         let screenH = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
-        return min(620, max(440, floor(screenH - 90)))
+        return min(660, max(480, floor(screenH - 90)))
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1803,7 +2198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let popHC = NSHostingController(rootView: MonitorDashboardView(store: store))
         popHC.sizingOptions = []
         pop.contentViewController = popHC
-        pop.contentSize = NSSize(width: 380, height: preferredContentHeight())
+        pop.contentSize = NSSize(width: 388, height: preferredContentHeight())
         self.popover = pop
 
         store.onStatusChange = { [weak self] in
@@ -1868,7 +2263,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            popover.contentSize = NSSize(width: 380, height: preferredContentHeight())
+            store.openTrigger += 1
+            popover.contentSize = NSSize(width: 388, height: preferredContentHeight())
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -1887,13 +2283,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if floatingPanel == nil {
             let panelHeight = preferredContentHeight()
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 380, height: panelHeight),
+                contentRect: NSRect(x: 0, y: 0, width: 388, height: panelHeight),
                 styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            panel.minSize = NSSize(width: 380, height: 420)
-            panel.maxSize = NSSize(width: 380, height: 860)
+            panel.minSize = NSSize(width: 388, height: 420)
+            panel.maxSize = NSSize(width: 388, height: 860)
             panel.titleVisibility = .hidden
             panel.titlebarAppearsTransparent = true
             panel.isMovableByWindowBackground = true
@@ -1923,6 +2319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             self.floatingPanel = panel
         }
+        store.openTrigger += 1
         floatingPanel?.makeKeyAndOrderFront(nil)
     }
 

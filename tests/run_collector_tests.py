@@ -760,6 +760,114 @@ def test_non_midnight_checkpoint_skipped():
     assert cutoff is None and reason == "no_midnight_checkpoint", (cutoff, reason)
 
 
+def test_bq_real_gcp_formats_and_free_tier_discount_skus():
+    bq = _load_bq()
+    dt_utc = bq.parse_rfc3339("2026-12-25 23:00:00 UTC")
+    assert dt_utc == datetime(2026, 12, 25, 23, 0, 0, tzinfo=timezone.utc), dt_utc
+    dt_short_p = bq.parse_rfc3339("2026-12-25 23:00:00.123456+00")
+    assert dt_short_p == datetime(2026, 12, 25, 23, 0, 0, 123456, tzinfo=timezone.utc), dt_short_p
+    dt_short_m = bq.parse_rfc3339("2026-12-25 15:00:00-08")
+    assert dt_short_m == datetime(2026, 12, 25, 23, 0, 0, tzinfo=timezone.utc), dt_short_m
+
+    assert bq.classify_sku_tag("Compute Engine", "4986-FDE4-A69A", "Network Standard Data Transfer Out to Internet from Oregon") == "standard_egress"
+    assert bq.classify_sku_tag("Compute Engine", "1A6E-670D-4ED3", "Network Standard Internet Data Transfer In to Oregon") == "ingress"
+    assert bq.classify_sku_tag("Compute Engine", "DE9E-AFBC-A15A", "Network Inter Zone Data Transfer Out") == "internal_transfer"
+    std_b, other_b = bq.classify_cutoff_egress_rows([
+        {
+            "project_id": "proj-1",
+            "sku_description": "Network Standard Data Transfer Out to Internet from Oregon",
+            "usage_amount": str(30 * GIB),
+            "usage_unit": "bytes",
+            "gross_cost": "0.0",
+            "free_tier_credit": "0.0",
+        },
+        {
+            "project_id": "proj-1",
+            "sku_description": "Network Standard Internet Data Transfer In to Oregon",
+            "usage_amount": str(40 * GIB),
+            "usage_unit": "bytes",
+            "gross_cost": "0.0",
+            "free_tier_credit": "0.0",
+        },
+        {
+            "project_id": "proj-1",
+            "sku_description": "Network Data Transfer Out via Carrier Peering Network - Americas Based",
+            "usage_amount": str(1 * GIB),
+            "usage_unit": "bytes",
+            "gross_cost": "1.21",
+            "free_tier_credit": "0.0",
+        },
+    ], project_id="proj-1")
+    assert std_b == 30 * GIB and other_b == 1 * GIB, (std_b, other_b)
+
+    summary = bq.summarize_billing_rows([
+        {
+            "project_id": "proj-1",
+            "service_description": "Compute Engine",
+            "sku_id": "168E-35F8-9C79",
+            "sku_description": "E2 Instance Core running free tier discount",
+            "currency": "JPY",
+            "gross_cost": "-138.49",
+            "free_tier_credit": "0.0",
+            "promotion_credit": "0.0",
+            "other_credit": "0.0",
+            "max_usage_end_time": "2026-12-25 23:00:00 UTC",
+            "max_export_time": "2026-12-25 23:30:00+00",
+        },
+        {
+            "project_id": "proj-1",
+            "service_description": "Compute Engine",
+            "sku_id": "CF4E-A0C7-E3BF",
+            "sku_description": "E2 Instance Core running in Americas",
+            "currency": "JPY",
+            "gross_cost": "138.49",
+            "free_tier_credit": "0.0",
+            "promotion_credit": "-0.75",
+            "other_credit": "0.0",
+        },
+        {
+            "project_id": "proj-1",
+            "service_description": "Compute Engine",
+            "sku_id": "2E72-F977-86B9",
+            "sku_description": "E2 Instance Ram running with free tier discount",
+            "currency": "JPY",
+            "gross_cost": "-74.25",
+            "free_tier_credit": "0.0",
+            "promotion_credit": "0.0",
+            "other_credit": "0.0",
+        },
+        {
+            "project_id": "proj-1",
+            "service_description": "Compute Engine",
+            "sku_id": "F449-33EC-A5EF",
+            "sku_description": "E2 Instance Ram running in Americas",
+            "currency": "JPY",
+            "gross_cost": "74.25",
+            "free_tier_credit": "0.0",
+            "promotion_credit": "-0.40",
+            "other_credit": "0.0",
+        },
+        {
+            "project_id": "proj-1",
+            "service_description": "Compute Engine",
+            "sku_id": "984A-1F27-2D1F",
+            "sku_description": "Network Data Transfer Out via Carrier Peering Network - Americas Based",
+            "currency": "JPY",
+            "gross_cost": "1.21",
+            "free_tier_credit": "0.0",
+            "promotion_credit": "-0.06",
+            "other_credit": "0.0",
+        },
+    ], project_id="proj-1")
+    assert round(summary["gross_cost"], 2) == 213.95, summary["gross_cost"]
+    assert round(summary["free_tier_credit"], 2) == -212.74, summary["free_tier_credit"]
+    assert round(summary["promotion_credit"], 2) == -1.21, summary["promotion_credit"]
+    assert round(summary["net_cost"], 2) == 0.0, summary["net_cost"]
+    assert round(summary["gross_cost"] + summary["free_tier_credit"] + summary["promotion_credit"] + summary["other_credit"], 6) == summary["net_cost"]
+    assert summary["max_usage_end_time"] == "2026-12-25T23:00:00+00:00"
+    assert summary["max_export_time"] == "2026-12-25T23:30:00+00:00"
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

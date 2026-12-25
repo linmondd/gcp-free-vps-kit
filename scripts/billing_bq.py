@@ -187,6 +187,10 @@ def parse_rfc3339(value: Optional[str]) -> Optional[datetime]:
             return None
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
+    elif re.search(r"\s+UTC$", text, flags=re.IGNORECASE):
+        text = re.sub(r"\s+UTC$", "+00:00", text, flags=re.IGNORECASE)
+    elif re.search(r"[+-]\d{2}$", text):
+        text = text + ":00"
     match = re.search(r"\.(\d+)([+-]\d{2}:\d{2})?$", text)
     if match:
         fraction = (match.group(1) + "000000")[:6]
@@ -482,6 +486,37 @@ def _to_float(value: Any) -> float:
         return 0.0
 
 
+def _is_standard_internet_egress(desc_lower: str) -> bool:
+    if any(
+        excl in desc_lower
+        for excl in (
+            "ingress",
+            "data transfer in",
+            "carrier peering",
+            "direct peering",
+            "cdn interconnect",
+            "premium tier",
+            "inter zone",
+            "inter region",
+        )
+    ):
+        return False
+    has_standard = any(
+        tok in desc_lower
+        for tok in (
+            "standard tier",
+            "network standard ",
+            "standard data transfer out",
+            "standard internet",
+        )
+    )
+    has_egress = any(
+        tok in desc_lower
+        for tok in ("egress", "data transfer out", "internet data transfer")
+    )
+    return has_standard and has_egress
+
+
 def classify_sku_tag(service_description: str, sku_id: str, sku_description: str) -> str:
     svc = (service_description or "").lower()
     sid = (sku_id or "").strip().upper()
@@ -490,7 +525,11 @@ def classify_sku_tag(service_description: str, sku_id: str, sku_description: str
         return "ipv4"
     if "carrier peering" in desc:
         return "carrier_peering"
-    if "standard tier" in desc and ("egress" in desc or "data transfer out" in desc or "internet data transfer" in desc):
+    if "ingress" in desc or "data transfer in" in desc:
+        return "ingress"
+    if "inter zone" in desc or "inter region" in desc:
+        return "internal_transfer"
+    if _is_standard_internet_egress(desc):
         return "standard_egress"
     if "premium tier" in desc and ("egress" in desc or "data transfer out" in desc or "internet data transfer" in desc):
         return "premium_egress"
@@ -529,22 +568,31 @@ def summarize_billing_rows(rows: list[dict[str, Any]], project_id: str = "", all
         if row_currency and not currency:
             currency = row_currency
 
+        svc = str(row.get("service_description") or "")
+        sku_id = str(row.get("sku_id") or "")
+        sku_desc = str(row.get("sku_description") or "")
+
         gross = _to_float(row.get("gross_cost"))
         free_tier = _to_float(row.get("free_tier_credit"))
         promotion = _to_float(row.get("promotion_credit"))
         other_credit = _to_float(row.get("other_credit"))
-        net = round(gross + free_tier + promotion + other_credit, 6)
+        # GCP emits some Always Free offsets as separate negative-cost SKUs
+        # (e.g. "E2 Instance Core running free tier discount") instead of credits[].
+        if gross < 0 and "free tier" in sku_desc.lower():
+            eff_gross = 0.0
+            eff_free_tier = free_tier + gross
+        else:
+            eff_gross = gross
+            eff_free_tier = free_tier
+        net = round(eff_gross + eff_free_tier + promotion + other_credit, 6)
 
-        gross_total += gross
-        free_tier_total += free_tier
+        gross_total += eff_gross
+        free_tier_total += eff_free_tier
         promotion_total += promotion
         other_credit_total += other_credit
 
-        svc = str(row.get("service_description") or "")
-        sku_id = str(row.get("sku_id") or "")
-        sku_desc = str(row.get("sku_description") or "")
         tag = classify_sku_tag(svc, sku_id, sku_desc)
-        if tag == "ipv4" and (gross + free_tier) > 1e-6:
+        if tag == "ipv4" and (eff_gross + eff_free_tier) > 1e-6:
             ipv4_billed = True
 
         sku_items.append({
@@ -557,8 +605,8 @@ def summarize_billing_rows(rows: list[dict[str, Any]], project_id: str = "", all
             "usage_unit": str(row.get("usage_unit") or ""),
             "usage_pricing_amount": round(_to_float(row.get("usage_pricing_amount")), 4),
             "pricing_unit": str(row.get("pricing_unit") or ""),
-            "gross_cost": round(gross, 6),
-            "free_tier_credit": round(free_tier, 6),
+            "gross_cost": round(eff_gross, 6),
+            "free_tier_credit": round(eff_free_tier, 6),
             "promotion_credit": round(promotion, 6),
             "other_credit": round(other_credit, 6),
             "net_cost": net,
@@ -616,8 +664,8 @@ SELECT
   SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) AS c WHERE UPPER(IFNULL(c.type, '')) = 'FREE_TIER'), 0)) AS free_tier_credit,
   SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) AS c WHERE UPPER(IFNULL(c.type, '')) = 'PROMOTION'), 0)) AS promotion_credit,
   SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) AS c WHERE UPPER(IFNULL(c.type, '')) NOT IN ('FREE_TIER', 'PROMOTION')), 0)) AS other_credit,
-  CAST(MAX(usage_end_time) AS STRING) AS max_usage_end_time,
-  CAST(MAX(export_time) AS STRING) AS max_export_time
+  FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(usage_end_time)) AS max_usage_end_time,
+  FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(export_time)) AS max_export_time
 FROM `{table}`
 WHERE _PARTITIONTIME >= TIMESTAMP(@part_start)
   AND _PARTITIONTIME < TIMESTAMP(@part_end)
@@ -692,14 +740,7 @@ def classify_cutoff_egress_rows(rows: list[dict[str, Any]], project_id: str = ""
         if row_bytes is None or row_bytes <= 0:
             continue
 
-        is_special_path = (
-            "carrier peering" in desc
-            or "direct peering" in desc
-            or "cdn interconnect" in desc
-            or "premium tier" in desc
-        )
-        is_standard_pool = ("standard tier" in desc) and not is_special_path
-        if is_standard_pool:
+        if _is_standard_internet_egress(desc):
             standard_bytes += row_bytes
             continue
 
