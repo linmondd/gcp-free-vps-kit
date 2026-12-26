@@ -328,6 +328,7 @@ gcp-free-vps-kit/
 ├── tests/                        # 脱敏回归测试套件（python3 tests/run_all.py）
 ├── mac-widget/                   # macOS 原生菜单栏/桌面悬浮监控小组件
 ├── win-widget/                   # Windows 托盘流量油表（免 SDK 编译，见 win-widget/README.md）
+├── CHANGELOG.md                  # 版本更新记录（已脱敏）
 └── docs/
     ├── CLIENT_IMPORT.md          # Mac / iOS 小火箭防踩坑指南 & 安卓 v2rayNG 导入
     ├── WINDOWS_CHINA.md          # Windows 专项排障：WSL1 兜底/离线包/代理/v2rayN
@@ -380,6 +381,7 @@ cp config.env.example config.env
 | [SECURITY.md](SECURITY.md) | 敏感数据边界、截图打码清单、提交前/CI 防泄密、泄露后轮换步骤 | 分享仓库、求助或疑似泄露时 |
 | [mac-widget/README.md](mac-widget/README.md) | macOS 菜单栏小组件功能、编译、通知授权与卸载方法 | 打算安装或卸载 Mac 油表小组件时 |
 | [win-widget/README.md](win-widget/README.md) | Windows 托盘油表：流量进度图标、出口均速、费用预估、预警/熔断弹窗 | Windows 用户想要常驻流量监控时 |
+| [CHANGELOG.md](CHANGELOG.md) | 按版本整理的更新历史（已脱敏，不含任何个人数据） | 查看历次功能演进与修复记录时 |
 
 ---
 

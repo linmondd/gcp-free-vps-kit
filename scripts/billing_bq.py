@@ -697,6 +697,77 @@ GROUP BY 1, 2, 3, 4, 5, 6, 7
     return summary
 
 
+def parse_baseline_as_of(value: str) -> Optional[datetime]:
+    """Parse a credit-balance baseline anchor (YYYY-MM-DD in PT or RFC3339) into UTC."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    if _DATE_RE.match(text):
+        try:
+            y, m, d = (int(x) for x in text.split("-"))
+            return datetime(y, m, d, 0, 0, 0, tzinfo=BILLING_TZ).astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return parse_rfc3339(text)
+
+
+def compute_credit_balance(baseline: float, promo_amount_since: float) -> dict[str, float]:
+    """Deduct BigQuery negative PROMOTION credit consumption from a user-calibrated baseline."""
+    base = max(0.0, float(baseline))
+    consumed = max(0.0, -float(promo_amount_since))
+    remaining = max(0.0, base - consumed)
+    return {
+        "baseline": round(base, 2),
+        "consumed_since": round(consumed, 2),
+        "remaining": round(remaining, 2),
+    }
+
+
+def query_promotion_credits_since(
+    table_fqn: str,
+    since_utc: datetime,
+    query_project: str = "",
+    gcloud_bin: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
+    run_cmd_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> dict[str, Any]:
+    """Query billing-account-wide PROMOTION credits ending after since_utc."""
+    table = validate_table_fqn(table_fqn)
+    q_proj = query_project or table.split(".", 1)[0]
+    eff_env = dict(env if env is not None else os.environ)
+    eff_gcloud = gcloud_bin or find_gcloud()
+    since_u = since_utc.astimezone(timezone.utc)
+    since_iso = since_u.strftime("%Y-%m-%dT%H:%M:%SZ")
+    part_start = (since_u - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sql = f"""
+SELECT
+  IFNULL(currency, '') AS currency,
+  SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) AS c WHERE UPPER(IFNULL(c.type, '')) = 'PROMOTION'), 0)) AS promo_amount
+FROM `{table}`
+WHERE _PARTITIONTIME >= TIMESTAMP(@part_start)
+  AND usage_end_time > TIMESTAMP(@since_ts)
+GROUP BY 1
+""".strip()
+    params = [
+        _build_param("part_start", "STRING", part_start),
+        _build_param("since_ts", "STRING", since_iso),
+    ]
+    status, rows, err = _bq_query(q_proj, sql, params, eff_gcloud, eff_env, run_cmd_fn=run_cmd_fn)
+    if status != "ok":
+        return {"status": status, "since_utc": since_iso, "error": err}
+    by_currency: dict[str, float] = {}
+    for row in rows:
+        cur = str(row.get("currency") or "").strip().upper() or "USD"
+        by_currency[cur] = round(by_currency.get(cur, 0.0) + _to_float(row.get("promo_amount")), 6)
+    total_promo = round(sum(by_currency.values()), 6)
+    return {
+        "status": "ok",
+        "since_utc": since_iso,
+        "by_currency": by_currency,
+        "total_promo_amount": total_promo,
+    }
+
+
 def usage_to_bytes(usage_amount: Any, usage_unit: str, usage_pricing_amount: Any = 0.0, pricing_unit: str = "") -> Optional[int]:
     """Convert BigQuery byte-volume usage units to integer bytes. Rejects non-volume units."""
     for amount, unit in ((usage_amount, usage_unit), (usage_pricing_amount, pricing_unit)):

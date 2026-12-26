@@ -180,6 +180,9 @@ def load_settings(config_path: Optional[Path] = None) -> dict[str, str]:
         "zone": setting("GCP_ZONE", "us-west1-b"),
         "instance_name": setting("VM_NAME"),
         "credit_note": setting("CREDIT_NOTE", "若账户有月度赠金可抵扣"),
+        "credit_balance_baseline": setting("CREDIT_BALANCE_BASELINE"),
+        "credit_balance_currency": setting("CREDIT_BALANCE_CURRENCY"),
+        "credit_balance_as_of": setting("CREDIT_BALANCE_AS_OF"),
         "warn_gib_cfg": setting("WARN_GIB", "190"),
         "limit_gib_cfg": setting("LIMIT_GIB", "200"),
         "billing_bq_dataset": setting("BILLING_BQ_DATASET"),
@@ -288,7 +291,7 @@ def write_vps_calibration(
     return True, ""
 
 
-BILLING_CACHE_SCHEMA_VERSION = 2
+BILLING_CACHE_SCHEMA_VERSION = 3
 
 
 def read_billing_cache(cache_path: Path) -> Optional[dict]:
@@ -867,6 +870,13 @@ def main() -> int:
             "est_unused_ip_usd_full_month": None,
             "est_total_gross_usd": None,
             "credit_note": settings["credit_note"],
+            "credit_balance_configured": False,
+            "credit_balance_mode": "unconfigured",
+            "credit_balance_baseline": None,
+            "credit_balance_as_of": "",
+            "credit_balance_currency": "",
+            "credit_balance_consumed_since": None,
+            "credit_balance_remaining": None,
             "status": "unknown",
             "health_ok": False,
             "alerts": ["尚未运行 deploy.sh 完成初始化配置"],
@@ -1026,9 +1036,12 @@ def main() -> int:
     # Resolve BigQuery real billing summary (with graceful fallback to estimated mode).
     billing_cache_dirty = False
     cutoff_cache: dict = {}
+    credit_since_cache: dict = {}
     if isinstance(cached_billing, dict) and cached_billing.get("month_pt") == current_billing_month and cached_billing.get("table") == bq_table:
         if isinstance(cached_billing.get("cutoff_cache"), dict):
             cutoff_cache = dict(cached_billing["cutoff_cache"])
+        if isinstance(cached_billing.get("credit_since_cache"), dict):
+            credit_since_cache = dict(cached_billing["credit_since_cache"])
     if not bq_table:
         billing_summary = {
             "status": "error" if bq_config_error else "not_configured",
@@ -1041,6 +1054,7 @@ def main() -> int:
         if billing_summary.get("status") in ("ok", "table_not_ready"):
             billing_summary.setdefault("synced_at", now_utc.isoformat())
             billing_summary["cutoff_cache"] = cutoff_cache
+            billing_summary["credit_since_cache"] = credit_since_cache
             billing_cache_dirty = True
     elif cached_billing is not None and cached_billing.get("month_pt") == current_billing_month and cached_billing.get("table") == bq_table:
         billing_summary = dict(cached_billing)
@@ -1158,6 +1172,73 @@ def main() -> int:
                             errors.append(f"calibration_writeback: {err_wb}")
                     else:
                         writeback_ok = True
+
+    # Optional credit-balance anchor ledger (GCP has no public remaining-balance API).
+    credit_balance_configured = False
+    credit_balance_mode = "unconfigured"
+    credit_balance_baseline_val: Optional[float] = None
+    credit_balance_as_of_raw = settings["credit_balance_as_of"].strip()
+    credit_balance_currency = ""
+    credit_balance_consumed_since: Optional[float] = None
+    credit_balance_remaining: Optional[float] = None
+    raw_bal_str = settings["credit_balance_baseline"].strip()
+    if raw_bal_str and credit_balance_as_of_raw:
+        try:
+            parsed_bal = float(raw_bal_str)
+            if math.isfinite(parsed_bal) and parsed_bal >= 0:
+                if billing_mod is None:
+                    billing_mod = load_billing_module()
+                as_of_dt = billing_mod.parse_baseline_as_of(credit_balance_as_of_raw)
+                if as_of_dt is not None:
+                    credit_balance_configured = True
+                    credit_balance_baseline_val = round(parsed_bal, 2)
+                    credit_balance_currency = (
+                        settings["credit_balance_currency"].strip()
+                        or (billing_summary.get("currency") if billing_source == "bigquery" else "")
+                        or "USD"
+                    ).upper()
+                    since_iso = as_of_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if billing_source == "bigquery" and bq_table:
+                        promo_res = None
+                        if (
+                            not args.sync_billing
+                            and credit_since_cache.get("status") == "ok"
+                            and credit_since_cache.get("since_utc") == since_iso
+                        ):
+                            promo_res = credit_since_cache
+                        else:
+                            try:
+                                promo_res = billing_mod.query_promotion_credits_since(
+                                    bq_table,
+                                    as_of_dt,
+                                    query_project=project_id,
+                                    gcloud_bin=GCLOUD_BIN,
+                                    env=ENV,
+                                    run_cmd_fn=run_cmd,
+                                )
+                                if promo_res.get("status") == "ok":
+                                    credit_since_cache = dict(promo_res)
+                                    billing_summary["credit_since_cache"] = credit_since_cache
+                                    billing_cache_dirty = True
+                            except Exception:
+                                promo_res = None
+                        if promo_res and promo_res.get("status") == "ok":
+                            by_cur = promo_res.get("by_currency") or {}
+                            promo_amt = float(by_cur.get(credit_balance_currency, 0.0)) if by_cur else 0.0
+                            bal_calc = billing_mod.compute_credit_balance(parsed_bal, promo_amt)
+                            credit_balance_mode = "bq_live"
+                            credit_balance_consumed_since = bal_calc["consumed_since"]
+                            credit_balance_remaining = bal_calc["remaining"]
+                        else:
+                            credit_balance_mode = "baseline_only"
+                            credit_balance_consumed_since = 0.0
+                            credit_balance_remaining = round(parsed_bal, 2)
+                    else:
+                        credit_balance_mode = "baseline_only"
+                        credit_balance_consumed_since = 0.0
+                        credit_balance_remaining = round(parsed_bal, 2)
+        except Exception:
+            pass
 
     if billing_cache_dirty and bq_table:
         try:
@@ -1385,6 +1466,13 @@ def main() -> int:
         "bq_standard_egress_gib": bq_standard_egress_gib,
         "other_paid_egress_gib": other_paid_egress_gib,
         "credit_note": settings["credit_note"],
+        "credit_balance_configured": credit_balance_configured,
+        "credit_balance_mode": credit_balance_mode,
+        "credit_balance_baseline": credit_balance_baseline_val,
+        "credit_balance_as_of": credit_balance_as_of_raw if credit_balance_configured else "",
+        "credit_balance_currency": credit_balance_currency,
+        "credit_balance_consumed_since": credit_balance_consumed_since,
+        "credit_balance_remaining": credit_balance_remaining,
         "cache_scope": {"project_id": project_id, "zone": zone, "instance_name": instance_name},
         "status": status,
         "health_ok": health_ok,

@@ -884,6 +884,89 @@ def test_bq_real_gcp_formats_and_free_tier_discount_skus():
     assert summary["max_export_time"] == "2026-12-25T23:30:00+00:00"
 
 
+def test_credit_balance_anchor_and_bq_deduction():
+    bq = _load_bq()
+    dt_date = bq.parse_baseline_as_of("2026-12-20")
+    assert dt_date is not None and dt_date.tzinfo == timezone.utc
+    dt_iso = bq.parse_baseline_as_of("2026-12-20T01:30:00Z")
+    assert dt_iso == datetime(2026, 12, 20, 1, 30, 0, tzinfo=timezone.utc)
+    assert bq.parse_baseline_as_of("not-a-date") is None
+
+    calc = bq.compute_credit_balance(500.00, -12.3456)
+    assert calc == {"baseline": 500.0, "consumed_since": 12.35, "remaining": 487.65}, calc
+    calc_floor = bq.compute_credit_balance(5.0, -20.0)
+    assert calc_floor["remaining"] == 0.0 and calc_floor["consumed_since"] == 20.0
+
+    # Unconfigured default
+    with tempfile.TemporaryDirectory() as td:
+        m = load_module()
+        rc, p, err = run_main(m, pathlib.Path(td) / "local", 'GCP_PROJECT_ID="proj-12345"\nVM_NAME="vm"\n', base_monkey(m, current_month(), 5.0))
+        assert rc == 0 and p, err
+        assert p["credit_balance_configured"] is False
+        assert p["credit_balance_mode"] == "unconfigured"
+        assert p["credit_balance_remaining"] is None
+
+    # Baseline-only fallback when BigQuery is not configured
+    with tempfile.TemporaryDirectory() as td:
+        m = load_module()
+        cfg = (
+            'GCP_PROJECT_ID="proj-12345"\nVM_NAME="vm"\n'
+            'CREDIT_BALANCE_BASELINE="250.50"\nCREDIT_BALANCE_CURRENCY="JPY"\n'
+            'CREDIT_BALANCE_AS_OF="2026-12-20T00:00:00Z"\n'
+        )
+        rc, p, err = run_main(m, pathlib.Path(td) / "local", cfg, base_monkey(m, current_month(), 5.0))
+        assert rc == 0 and p, err
+        assert p["credit_balance_configured"] is True
+        assert p["credit_balance_mode"] == "baseline_only"
+        assert p["credit_balance_currency"] == "JPY"
+        assert p["credit_balance_remaining"] == 250.5
+        assert p["credit_balance_consumed_since"] == 0.0
+
+    # Live BQ auto-deduction mode
+    with tempfile.TemporaryDirectory() as td:
+        m = load_module()
+        fake_bq = _load_bq()
+        month_pt = current_month()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        fake_bq.query_monthly_billing = lambda *a, **k: {
+            "status": "ok",
+            "table": "proj-12345.billing_export.gcp_billing_export_v1_XXXXXX_XXXXXX",
+            "month_pt": month_pt,
+            "invoice_month": month_pt.replace("-", ""),
+            "currency": "JPY",
+            "gross_cost": 100.0,
+            "free_tier_credit": -50.0,
+            "promotion_credit": -50.0,
+            "other_credit": 0.0,
+            "net_cost": 0.0,
+            "ipv4_billed": False,
+            "sku_items": [],
+            "max_usage_end_time": now_iso,
+            "max_export_time": now_iso,
+            "synced_at": now_iso,
+        }
+        fake_bq.query_promotion_credits_since = lambda *a, **k: {
+            "status": "ok",
+            "since_utc": "2026-12-20T00:00:00Z",
+            "by_currency": {"JPY": -42.25},
+            "total_promo_amount": -42.25,
+        }
+        monkey = base_monkey(m, month_pt, 5.0)
+        monkey["load_billing_module"] = lambda: fake_bq
+        cfg = (
+            'GCP_PROJECT_ID="proj-12345"\nGCP_BILLING_ACCOUNT_ID="XXXXXX-XXXXXX-XXXXXX"\nVM_NAME="vm"\n'
+            'BILLING_BQ_DATASET="billing_export"\n'
+            'CREDIT_BALANCE_BASELINE="300.00"\nCREDIT_BALANCE_CURRENCY="JPY"\n'
+            'CREDIT_BALANCE_AS_OF="2026-12-20T00:00:00Z"\n'
+        )
+        rc, p, err = run_main(m, pathlib.Path(td) / "local", cfg, monkey)
+        assert rc == 0 and p, err
+        assert p["credit_balance_configured"] is True
+        assert p["credit_balance_mode"] == "bq_live"
+        assert p["credit_balance_consumed_since"] == 42.25
+        assert p["credit_balance_remaining"] == 257.75
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

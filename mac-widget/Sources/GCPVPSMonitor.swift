@@ -116,6 +116,13 @@ struct VPSStatus: Codable {
     let bq_standard_egress_gib: Double?
     let other_paid_egress_gib: Double?
     let credit_note: String
+    let credit_balance_configured: Bool?
+    let credit_balance_mode: String?
+    let credit_balance_baseline: Double?
+    let credit_balance_as_of: String?
+    let credit_balance_currency: String?
+    let credit_balance_consumed_since: Double?
+    let credit_balance_remaining: Double?
     let cache_scope: CacheScope?
     let status: String?
     let health_ok: Bool
@@ -1098,6 +1105,116 @@ final class MonitorStore: ObservableObject {
         AppPaths.readKVFile(AppPaths.credentialsFile)
     }
 
+    func promptCreditBalanceBaseline(billingAccount: String, defaultCurrency: String, currentRemaining: Double?) {
+        let cur = defaultCurrency.isEmpty ? "USD" : defaultCurrency.uppercased()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "设置账户赠金余额基线"
+        alert.informativeText = "Google Cloud 暂未开放“剩余赠金余额”公开查询接口。\n\n填入你在官方赠金页面看到的当前余额（\(cur)）后，小组件会基于 BigQuery 实账里的赠金抵扣自动实时倒扣；仅保存在本机 config.env（权限 600）。留空保存可清除基线。"
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 230, height: 24))
+        input.placeholderString = cur == "JPY" ? "例如 1000.00" : "例如 10.00"
+        if let currentRemaining {
+            input.stringValue = String(format: "%.2f", currentRemaining)
+        }
+        alert.accessoryView = input
+        alert.addButton(withTitle: "保存并倒扣")
+        alert.addButton(withTitle: "打开官方赠金页")
+        alert.addButton(withTitle: "取消")
+
+        NSApp.activate(ignoringOtherApps: true)
+        let resp = alert.runModal()
+        if resp == .alertSecondButtonReturn {
+            let url = billingAccount.isEmpty
+                ? "https://console.cloud.google.com/billing"
+                : "https://console.cloud.google.com/billing/\(billingAccount)/credits/all"
+            openURL(url)
+            return
+        }
+        guard resp == .alertFirstButtonReturn else { return }
+
+        let raw = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            do {
+                try Self.updateConfigKeys([
+                    "CREDIT_BALANCE_BASELINE": "",
+                    "CREDIT_BALANCE_CURRENCY": "",
+                    "CREDIT_BALANCE_AS_OF": "",
+                ])
+                actionNotice = "已清除赠金余额基线，正在刷新..."
+                refresh(manual: false, preserveNotice: true)
+            } catch {
+                actionNotice = "写入配置失败：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        let cleaned = raw.replacingOccurrences(of: ",", with: "")
+        guard let value = Double(cleaned), value.isFinite, value >= 0, value <= 100_000_000 else {
+            actionNotice = "请输入有效的非负数字（例如 10.00 或 1000.00）"
+            return
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let asOf = iso.string(from: Date())
+        let formatted = String(format: "%.2f", value)
+
+        do {
+            try Self.updateConfigKeys([
+                "CREDIT_BALANCE_BASELINE": formatted,
+                "CREDIT_BALANCE_CURRENCY": cur,
+                "CREDIT_BALANCE_AS_OF": asOf,
+            ])
+            actionNotice = "已保存赠金基线，正在同步实账..."
+            refresh(manual: true, preserveNotice: true)
+        } catch {
+            actionNotice = "写入配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    private static func updateConfigKeys(_ updates: [String: String]) throws {
+        let cfgURL = URL(fileURLWithPath: AppPaths.configFile)
+        let fm = FileManager.default
+        let dirURL = cfgURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dirURL.path) {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        }
+        let existing = (try? String(contentsOf: cfgURL, encoding: .utf8)) ?? ""
+        var lines = existing.isEmpty ? [] : existing.components(separatedBy: .newlines)
+        // Drop a single trailing empty element produced by final newline so appends stay neat.
+        if lines.last == "" {
+            lines.removeLast()
+        }
+        var seen: Set<String> = []
+        for idx in lines.indices {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let newVal = updates[key] {
+                lines[idx] = "\(key)=\"\(newVal)\""
+                seen.insert(key)
+            }
+        }
+        for key in updates.keys.sorted() where !seen.contains(key) {
+            lines.append("\(key)=\"\(updates[key] ?? "")\"")
+        }
+        let output = lines.joined(separator: "\n") + "\n"
+        let tmpURL = dirURL.appendingPathComponent(".config.env.tmp.\(UUID().uuidString)")
+        try output.write(to: tmpURL, atomically: false, encoding: .utf8)
+        chmod(tmpURL.path, 0o600)
+        if Darwin.rename(tmpURL.path, cfgURL.path) != 0 {
+            let errCode = errno
+            try? fm.removeItem(at: tmpURL)
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errCode),
+                userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(errCode))]
+            )
+        }
+        chmod(cfgURL.path, 0o600)
+    }
+
 
     nonisolated private static func isLocalPortOpen(port: UInt16) -> Bool {
         let sock = socket(AF_INET, SOCK_STREAM, 0)
@@ -1161,6 +1278,20 @@ private enum WidgetPalette {
     static let safeTint = dynamic(light: 0x0F9D76, dark: 0x34D399)
     static let warnTint = dynamic(light: 0xD97706, dark: 0xFBBF24)
     static let dangerTint = dynamic(light: 0xDC2626, dark: 0xF87171)
+
+    // Luminous multi-stop progress bar gradients
+    static let trackBgTop = dynamic(light: 0xE2ECF8, dark: 0x152030)
+    static let trackBgBottom = dynamic(light: 0xEFF5FD, dark: 0x1D2B40)
+    static let barSkyStart = dynamic(light: 0x7DD3FC, dark: 0x38BDF8)
+    static let barSkyMid1 = dynamic(light: 0x38BDF8, dark: 0x60A5FA)
+    static let barSkyMid2 = dynamic(light: 0x3B82F6, dark: 0x3B82F6)
+    static let barSkyEnd = dynamic(light: 0x1D4ED8, dark: 0x818CF8)
+    static let barWarnStart = dynamic(light: 0xFDE68A, dark: 0xFDE68A)
+    static let barWarnMid = dynamic(light: 0xF59E0B, dark: 0xF59E0B)
+    static let barWarnEnd = dynamic(light: 0xD97706, dark: 0xD97706)
+    static let barDangerStart = dynamic(light: 0xFCA5A5, dark: 0xFCA5A5)
+    static let barDangerMid = dynamic(light: 0xEF4444, dark: 0xEF4444)
+    static let barDangerEnd = dynamic(light: 0xB91C1C, dark: 0xDC2626)
 }
 
 private struct HeaderHeightKey: PreferenceKey {
@@ -1604,17 +1735,43 @@ struct MonitorDashboardView: View {
         let tripConfirmed = s.tripped == 1 && s.xui_active != nil
         let isDanger = tripConfirmed || ratio >= 1.0
         let pctColor: Color = displayUsed == nil ? WidgetPalette.inkTertiary : (isDanger ? WidgetPalette.dangerTint : (s.tripped == 1 || isWarn ? WidgetPalette.warnTint : WidgetPalette.brandBlue))
+        let glowColor: Color = displayUsed == nil ? .clear : (isDanger ? WidgetPalette.dangerTint : (s.tripped == 1 || isWarn ? WidgetPalette.warnTint : WidgetPalette.brandBlue))
         let barGradient: LinearGradient = {
             if displayUsed == nil {
-                return LinearGradient(colors: [WidgetPalette.inkTertiary.opacity(0.5)], startPoint: .leading, endPoint: .trailing)
+                return LinearGradient(colors: [WidgetPalette.inkTertiary.opacity(0.45)], startPoint: .leading, endPoint: .trailing)
             }
             if isDanger {
-                return LinearGradient(colors: [WidgetPalette.dangerTint.opacity(0.85), WidgetPalette.dangerTint], startPoint: .leading, endPoint: .trailing)
+                return LinearGradient(
+                    stops: [
+                        .init(color: WidgetPalette.barDangerStart, location: 0.0),
+                        .init(color: WidgetPalette.barDangerMid, location: 0.52),
+                        .init(color: WidgetPalette.barDangerEnd, location: 1.0),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
             }
             if s.tripped == 1 || isWarn {
-                return LinearGradient(colors: [WidgetPalette.warnTint.opacity(0.85), WidgetPalette.warnTint], startPoint: .leading, endPoint: .trailing)
+                return LinearGradient(
+                    stops: [
+                        .init(color: WidgetPalette.barWarnStart, location: 0.0),
+                        .init(color: WidgetPalette.barWarnMid, location: 0.52),
+                        .init(color: WidgetPalette.barWarnEnd, location: 1.0),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
             }
-            return LinearGradient(colors: [WidgetPalette.brandBlueLight, WidgetPalette.brandBlue], startPoint: .leading, endPoint: .trailing)
+            return LinearGradient(
+                stops: [
+                    .init(color: WidgetPalette.barSkyStart, location: 0.0),
+                    .init(color: WidgetPalette.barSkyMid1, location: 0.34),
+                    .init(color: WidgetPalette.barSkyMid2, location: 0.68),
+                    .init(color: WidgetPalette.barSkyEnd, location: 1.0),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
         }()
 
         return cardBox {
@@ -1659,19 +1816,52 @@ struct MonitorDashboardView: View {
             }
 
             GeometryReader { geo in
+                let fillWidth: CGFloat = displayUsed == nil ? 0 : max(10, geo.size.width * ratio)
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(WidgetPalette.tintSurface)
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(barGradient)
-                        .frame(width: displayUsed == nil ? 0 : max(8, geo.size.width * ratio))
-                    Rectangle()
-                        .fill(WidgetPalette.warnTint.opacity(isWarn ? 0.85 : 0.45))
-                        .frame(width: 1.5, height: 10)
-                        .offset(x: max(0, geo.size.width * warnRatio - 0.75))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [WidgetPalette.trackBgTop, WidgetPalette.trackBgBottom],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(Capsule().stroke(WidgetPalette.cardBorder.opacity(0.85), lineWidth: 0.6))
+
+                    if fillWidth > 0 {
+                        ZStack(alignment: .trailing) {
+                            Capsule()
+                                .fill(barGradient)
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(0.38), location: 0.0),
+                                    .init(color: Color.white.opacity(0.06), location: 0.55),
+                                    .init(color: Color.clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            RadialGradient(
+                                colors: [Color.white.opacity(0.38), Color.clear],
+                                center: .center,
+                                startRadius: 0,
+                                endRadius: 16
+                            )
+                            .frame(width: 24, height: 18)
+                            .offset(x: 4)
+                        }
+                        .frame(width: fillWidth)
+                        .clipShape(Capsule())
+                        .shadow(color: glowColor.opacity(0.28), radius: 4, x: 0, y: 1.5)
+                    }
+
+                    Capsule()
+                        .fill(WidgetPalette.warnTint.opacity(isWarn ? 0.9 : 0.48))
+                        .frame(width: 2, height: 11)
+                        .offset(x: max(0, geo.size.width * warnRatio - 1))
                 }
             }
-            .frame(height: 10)
+            .frame(height: 11)
             .help(String(format: "浅橙色刻度为预警线（%.0f GB），满 %.0f GB 自动断流", s.warn_gib, s.limit_gib))
 
             if calActive {
@@ -2017,13 +2207,8 @@ struct MonitorDashboardView: View {
                     }
                 }
 
-                if !s.credit_note.isEmpty {
-                    Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
-                    Text("赠金备注：\(s.credit_note)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(WidgetPalette.inkTertiary)
-                        .lineLimit(2)
-                }
+                Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
+                creditBalanceSection(s, defaultCurrency: cur, fallbackNote: "")
             } else {
                 let instanceKnown = s.vm_status != "UNKNOWN"
                 let computeFree = instanceKnown && s.free_region_ok && s.machine_type == "e2-micro" && s.provisioning_model == "STANDARD"
@@ -2084,10 +2269,126 @@ struct MonitorDashboardView: View {
                     return "尚未开启官方实账同步，当前按公开价粗估。"
                 }()
                 Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
-                Text(s.credit_note.isEmpty ? bqHint : "\(bqHint)赠金备注：\(s.credit_note)")
+                creditBalanceSection(s, defaultCurrency: s.billing_currency ?? "USD", fallbackNote: bqHint)
+            }
+        }
+    }
+
+    private func shortBaselineDate(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "" }
+        if raw.count >= 10 {
+            let mmdd = raw.dropFirst(5).prefix(5)
+            return String(mmdd)
+        }
+        return raw
+    }
+
+    private func creditBalanceSection(_ s: VPSStatus, defaultCurrency: String, fallbackNote: String) -> some View {
+        let creditsURL = s.billing_account.isEmpty
+            ? "https://console.cloud.google.com/billing"
+            : "https://console.cloud.google.com/billing/\(s.billing_account)/credits/all"
+        let configured = s.credit_balance_configured == true && s.credit_balance_remaining != nil
+        let balCur = (s.credit_balance_currency?.isEmpty == false ? s.credit_balance_currency! : defaultCurrency).uppercased()
+        let isLive = s.credit_balance_mode == "bq_live"
+
+        return VStack(alignment: .leading, spacing: 4) {
+            if configured, let rem = s.credit_balance_remaining {
+                let base = s.credit_balance_baseline ?? rem
+                let consumed = s.credit_balance_consumed_since ?? 0
+                let dateTag = shortBaselineDate(s.credit_balance_as_of)
+
+                HStack(spacing: 6) {
+                    Text("账户赠金余额")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(WidgetPalette.inkSecondary)
+                    Text(isLive ? "实时倒扣" : "静态基线")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(WidgetPalette.brandSoftBg, in: Capsule())
+                        .foregroundStyle(WidgetPalette.brandBlue)
+                    Spacer()
+                    Text("约 \(formatCurrency(rem, currency: balCur))")
+                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(rem > 0 ? WidgetPalette.brandBlue : WidgetPalette.warnTint)
+                    Button("校准") {
+                        store.promptCreditBalanceBaseline(
+                            billingAccount: s.billing_account,
+                            defaultCurrency: balCur,
+                            currentRemaining: rem
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(WidgetPalette.inkSecondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(WidgetPalette.tintSurface, in: RoundedRectangle(cornerRadius: 5))
+
+                    Button("核对 ↗") {
+                        store.openURL(creditsURL)
+                    }
+                    .buttonStyle(.plain)
                     .font(.system(size: 10))
                     .foregroundStyle(WidgetPalette.inkTertiary)
-                    .lineLimit(2)
+                }
+
+                Text("基线 \(formatCurrency(base, currency: balCur))\(dateTag.isEmpty ? "" : "（\(dateTag)）") · 期间已扣 \(formatCurrency(consumed, currency: balCur))")
+                    .font(.system(size: 10))
+                    .foregroundStyle(WidgetPalette.inkTertiary)
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 6) {
+                    Text("账户赠金余额")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(WidgetPalette.inkSecondary)
+                    Spacer()
+                    Button("填入余额") {
+                        store.promptCreditBalanceBaseline(
+                            billingAccount: s.billing_account,
+                            defaultCurrency: balCur,
+                            currentRemaining: nil
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(WidgetPalette.brandBlue)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(WidgetPalette.brandSoftBg, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(WidgetPalette.brandSoftBorder, lineWidth: 0.8))
+
+                    Button("官方查看 ↗") {
+                        store.openURL(creditsURL)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10))
+                    .foregroundStyle(WidgetPalette.inkTertiary)
+                }
+
+                if !fallbackNote.isEmpty {
+                    Text(fallbackNote)
+                        .font(.system(size: 10))
+                        .foregroundStyle(WidgetPalette.inkTertiary)
+                        .lineLimit(2)
+                } else if !s.credit_note.isEmpty {
+                    Text("赠金备注：\(s.credit_note)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(WidgetPalette.inkTertiary)
+                        .lineLimit(2)
+                } else {
+                    Text("Google 暂未开放余额接口，填入后按官方账单自动倒扣")
+                        .font(.system(size: 10))
+                        .foregroundStyle(WidgetPalette.inkTertiary)
+                        .lineLimit(2)
+                }
+            }
+            if configured && !s.credit_note.isEmpty {
+                Text("备注：\(s.credit_note)")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(WidgetPalette.inkTertiary)
+                    .lineLimit(1)
             }
         }
     }

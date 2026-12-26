@@ -98,6 +98,13 @@ Google Cloud 是**按 SKU 分项计费**的，这台机器一共只涉及以下 
 - **15% 安全帽与 `display` / `daily_writeback` 双开关**：开源模板默认 `GUARD_CALIBRATION_MODE="display"`（仅校准小组件展示，VPS 保持纯网卡保守熔断）；设为 `daily_writeback` 时，采集器将合法校准结果经 IAP SSH 原子写回 VPS `calibration` 文件，守护内仍二次强制夹紧在 `GUARD_CALIBRATION_MAX_EXEMPT_RATIO`（默认 `0.15`，硬上限 `0.25`）。
 - **跨机共享池反向收紧与 Fail-Closed**：当 BigQuery 账号级 Standard 出站大于本机网卡读数时（说明同账号他机也在消耗 200 GiB 免费池），自动将 `EXEMPT_BYTES` 置 `0` 并写入 `SHARED_EXTRA_BYTES` 提前预警与熔断；跨 `MONTH_PT` 自动清空作废旧校准，校准文件若为 symlink、非 `root:root`、组/其他可写或字段损坏，守护直接忽略并退回纯网卡计数。
 
+### 4. 账户赠金余额（基线锚点 + BigQuery 实时倒扣）
+
+Google Cloud 官方 API 与 `gcloud` 均**不提供“剩余赠金余额”直接查询接口**。本工具包采用透明、可控的“锚点 + 实时倒扣”机制：
+1. 在 macOS 小组件点击 **「填入余额 / 校准」**（或在本地 `config.env` 填写 `CREDIT_BALANCE_BASELINE`、`CREDIT_BALANCE_CURRENCY`、`CREDIT_BALANCE_AS_OF`），记录你在 GCP Console **Billing → Credits** 页面看到的当前余额；
+2. 启用 BigQuery 导出后，采集器会自动汇总该时间点之后全账号已入账的 `PROMOTION` 抵扣额并实时扣减，展示预计剩余余额；
+3. 由于入账存在小时级延迟，且可能出现新发月度赠金或赠金过期，面板同时保留 **「核对 ↗」** 按钮，建议每月或新发赠金后点击 **「校准」** 复核一次。
+
 ---
 
 ## 四、选型对比：美国俄勒冈免费机 vs 台湾低延迟机

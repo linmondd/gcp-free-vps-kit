@@ -373,6 +373,9 @@ def test_deploy_preserves_billing_and_calibration_keys() -> None:
             + 'BILLING_SYNC_INTERVAL_MINUTES="30"\n'
             + 'GUARD_CALIBRATION_MODE="daily_writeback"\n'
             + 'GUARD_CALIBRATION_MAX_EXEMPT_RATIO="0.15"\n'
+            + 'CREDIT_BALANCE_BASELINE="500.25"\n'
+            + 'CREDIT_BALANCE_CURRENCY="JPY"\n'
+            + 'CREDIT_BALANCE_AS_OF="2026-12-20T00:00:00Z"\n'
         )
         r = subprocess.run(
             [str(repo / "deploy.sh"), "--yes", "--config", str(cfg)],
@@ -387,6 +390,9 @@ def test_deploy_preserves_billing_and_calibration_keys() -> None:
             'BILLING_SYNC_INTERVAL_MINUTES="30"',
             'GUARD_CALIBRATION_MODE="daily_writeback"',
             'GUARD_CALIBRATION_MAX_EXEMPT_RATIO="0.15"',
+            'CREDIT_BALANCE_BASELINE="500.25"',
+            'CREDIT_BALANCE_CURRENCY="JPY"',
+            'CREDIT_BALANCE_AS_OF="2026-12-20T00:00:00Z"',
         ):
             assert expected in rewritten, f"missing preserved key {expected} in:\n{rewritten}"
 
@@ -407,6 +413,36 @@ def test_deploy_preserves_billing_and_calibration_keys() -> None:
             env=deploy_env(bindir), text=True, capture_output=True, timeout=15,
         )
         assert r_bad_ratio.returncode != 0 and "GUARD_CALIBRATION_MAX_EXEMPT_RATIO" in r_bad_ratio.stderr, r_bad_ratio.stderr
+
+        bad_bal = bad_ratio.replace('GUARD_CALIBRATION_MAX_EXEMPT_RATIO="0.40"', 'GUARD_CALIBRATION_MAX_EXEMPT_RATIO="0.15"').replace(
+            'CREDIT_BALANCE_BASELINE="500.25"', 'CREDIT_BALANCE_BASELINE="-10"'
+        )
+        cfg.write_text(bad_bal)
+        r_bad_bal = subprocess.run(
+            [str(repo / "deploy.sh"), "--yes", "--config", str(cfg)],
+            env=deploy_env(bindir), text=True, capture_output=True, timeout=15,
+        )
+        assert r_bad_bal.returncode != 0 and "CREDIT_BALANCE_BASELINE" in r_bad_bal.stderr, r_bad_bal.stderr
+
+        bad_cur = bad_bal.replace('CREDIT_BALANCE_BASELINE="-10"', 'CREDIT_BALANCE_BASELINE="500.25"').replace(
+            'CREDIT_BALANCE_CURRENCY="JPY"', 'CREDIT_BALANCE_CURRENCY="jp"'
+        )
+        cfg.write_text(bad_cur)
+        r_bad_cur = subprocess.run(
+            [str(repo / "deploy.sh"), "--yes", "--config", str(cfg)],
+            env=deploy_env(bindir), text=True, capture_output=True, timeout=15,
+        )
+        assert r_bad_cur.returncode != 0 and "CREDIT_BALANCE_CURRENCY" in r_bad_cur.stderr, r_bad_cur.stderr
+
+        bad_asof = bad_cur.replace('CREDIT_BALANCE_CURRENCY="jp"', 'CREDIT_BALANCE_CURRENCY="JPY"').replace(
+            'CREDIT_BALANCE_AS_OF="2026-12-20T00:00:00Z"', 'CREDIT_BALANCE_AS_OF="not-a-date"'
+        )
+        cfg.write_text(bad_asof)
+        r_bad_asof = subprocess.run(
+            [str(repo / "deploy.sh"), "--yes", "--config", str(cfg)],
+            env=deploy_env(bindir), text=True, capture_output=True, timeout=15,
+        )
+        assert r_bad_asof.returncode != 0 and "CREDIT_BALANCE_AS_OF" in r_bad_asof.stderr, r_bad_asof.stderr
 
 
 def test_vps_network_tuning_defaults() -> None:
