@@ -288,6 +288,9 @@ def write_vps_calibration(
     return True, ""
 
 
+BILLING_CACHE_SCHEMA_VERSION = 2
+
+
 def read_billing_cache(cache_path: Path) -> Optional[dict]:
     if not cache_path.exists():
         return None
@@ -300,6 +303,8 @@ def read_billing_cache(cache_path: Path) -> Optional[dict]:
 
 def billing_cache_is_fresh(cached: Optional[dict], table_fqn: str, month_pt: str, ttl_minutes: int, now_utc: datetime) -> bool:
     if not cached:
+        return False
+    if cached.get("schema_version") != BILLING_CACHE_SCHEMA_VERSION:
         return False
     if cached.get("table") != table_fqn or cached.get("month_pt") != month_pt:
         return False
@@ -1157,6 +1162,7 @@ def main() -> int:
     if billing_cache_dirty and bq_table:
         try:
             cache_to_write = dict(billing_summary)
+            cache_to_write["schema_version"] = BILLING_CACHE_SCHEMA_VERSION
             cache_to_write.setdefault("updated_iso", datetime.now().astimezone().isoformat())
             cache_to_write["cache_scope"] = {"project_id": project_id, "zone": zone, "instance_name": instance_name}
             atomic_write_json(billing_cache_path, cache_to_write)

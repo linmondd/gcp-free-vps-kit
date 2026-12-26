@@ -675,7 +675,9 @@ def test_billing_cache_ttl_and_sync_billing_override():
         month_pt = current_month()
         table = "proj-12345.billing_export.gcp_billing_export_v1_XXXXXX_XXXXXX"
         now_iso = datetime.now(timezone.utc).isoformat()
-        (cache_dir / "billing_cache.json").write_text(json.dumps({
+        m = load_module()
+        cache_obj = {
+            "schema_version": m.BILLING_CACHE_SCHEMA_VERSION,
             "status": "ok",
             "table": table,
             "month_pt": month_pt,
@@ -692,8 +694,11 @@ def test_billing_cache_ttl_and_sync_billing_override():
             "max_export_time": now_iso,
             "synced_at": now_iso,
             "cutoff_cache": {},
-        }))
-        m = load_module()
+        }
+        (cache_dir / "billing_cache.json").write_text(json.dumps(cache_obj))
+        now_dt = datetime.now(timezone.utc)
+        assert m.billing_cache_is_fresh({k: v for k, v in cache_obj.items() if k != "schema_version"}, table, month_pt, 60, now_dt) is False
+        assert m.billing_cache_is_fresh(dict(cache_obj, schema_version=1), table, month_pt, 60, now_dt) is False
         calls = []
         fake_bq = _load_bq()
         fake_bq.resolve_billing_table = lambda *a, **k: table
@@ -742,6 +747,17 @@ def test_billing_cache_ttl_and_sync_billing_override():
         p2 = json.loads(out.getvalue())
         assert rc2 == 0 and p2["billing_gross_cost"] == 200.0
         assert len(calls) == 1, f"expected forced BQ call, got {calls}"
+        persisted = json.loads((cache_dir / "billing_cache.json").read_text())
+        assert persisted.get("schema_version") == m.BILLING_CACHE_SCHEMA_VERSION
+
+        # Legacy cache without schema_version triggers immediate refresh even within TTL
+        stale_obj = dict(persisted)
+        stale_obj.pop("schema_version", None)
+        stale_obj["gross_cost"] = 123.0
+        (cache_dir / "billing_cache.json").write_text(json.dumps(stale_obj))
+        rc3, p3, err3 = run_main(m, local, cfg, monkey)
+        assert rc3 == 0 and p3 and p3["billing_gross_cost"] == 200.0, err3
+        assert len(calls) == 2, f"expected stale schema refresh, got {calls}"
 
 
 def test_non_midnight_checkpoint_skipped():

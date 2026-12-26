@@ -524,6 +524,7 @@ final class MonitorStore: ObservableObject {
     private var inFlightNotifications: Set<String> = []
     var onStatusChange: (() -> Void)?
     var onPinToggle: ((Bool) -> Void)?
+    var onDesiredHeightChange: ((CGFloat) -> Void)?
 
     init() {
         loadCache()
@@ -547,6 +548,12 @@ final class MonitorStore: ObservableObject {
         }
     }
 
+    private static func parseISO(_ raw: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+    }
+
     func loadCache() {
         let url = URL(fileURLWithPath: AppPaths.cacheFile)
         guard let data = try? Data(contentsOf: url),
@@ -558,6 +565,31 @@ final class MonitorStore: ObservableObject {
         }
         self.status = decoded
         self.onStatusChange?()
+    }
+
+    func loadCacheIfNewer() {
+        let url = URL(fileURLWithPath: AppPaths.cacheFile)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(VPSStatus.self, from: data) else {
+            return
+        }
+        if let scope = decoded.cache_scope, !scope.isEmpty, scope != AppPaths.cacheScope {
+            return
+        }
+        guard let current = self.status else {
+            self.status = decoded
+            self.onStatusChange?()
+            return
+        }
+        let diskDate = Self.parseISO(decoded.updated_iso)
+        let currentDate = Self.parseISO(current.updated_iso)
+        if let diskDate, currentDate.map({ diskDate > $0 }) ?? true {
+            self.status = decoded
+            self.onStatusChange?()
+        } else if diskDate == nil && decoded.updated_iso != current.updated_iso {
+            self.status = decoded
+            self.onStatusChange?()
+        }
     }
 
     func startAutoRefresh() {
@@ -1097,6 +1129,55 @@ private struct BillingCategoryRow: Identifiable {
     let currency: String
 }
 
+// MARK: - Antigravity Cool Blue Palette (Adaptive Light & Dark)
+
+private enum WidgetPalette {
+    private static func dynamic(light: UInt32, lightAlpha: CGFloat = 1.0, dark: UInt32, darkAlpha: CGFloat = 1.0) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            let alpha = isDark ? darkAlpha : lightAlpha
+            return NSColor(
+                srgbRed: CGFloat((hex >> 16) & 0xff) / 255.0,
+                green: CGFloat((hex >> 8) & 0xff) / 255.0,
+                blue: CGFloat(hex & 0xff) / 255.0,
+                alpha: alpha
+            )
+        })
+    }
+
+    static let canvasBg = dynamic(light: 0xF5F8FD, dark: 0x0F1520)
+    static let cardBg = dynamic(light: 0xFFFFFF, dark: 0x161F2E)
+    static let cardBorder = dynamic(light: 0xDCE7F6, dark: 0x25344D)
+    static let tintSurface = dynamic(light: 0xEEF4FC, dark: 0x1C293D)
+    static let brandBlue = dynamic(light: 0x2563EB, dark: 0x60A5FA)
+    static let brandBlueLight = dynamic(light: 0x60A5FA, dark: 0x93C5FD)
+    static let brandSoftBg = dynamic(light: 0xE0ECFF, dark: 0x2563EB, darkAlpha: 0.24)
+    static let brandSoftBorder = dynamic(light: 0xC7DCFC, dark: 0x60A5FA, darkAlpha: 0.35)
+    static let inkPrimary = dynamic(light: 0x0F172A, dark: 0xF1F5F9)
+    static let inkSecondary = dynamic(light: 0x52627A, dark: 0x94A3B8)
+    static let inkTertiary = dynamic(light: 0x7E8FA6, dark: 0x64748B)
+    static let hairline = dynamic(light: 0xD7E3F4, dark: 0x273750)
+    static let safeTint = dynamic(light: 0x0F9D76, dark: 0x34D399)
+    static let warnTint = dynamic(light: 0xD97706, dark: 0xFBBF24)
+    static let dangerTint = dynamic(light: 0xDC2626, dark: 0xF87171)
+}
+
+private struct HeaderHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct BodyContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct FooterHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 // MARK: - SwiftUI Views
 
 struct MonitorDashboardView: View {
@@ -1106,6 +1187,15 @@ struct MonitorDashboardView: View {
     @State private var showRawSKUs: Bool = false
     @State private var showGuardrailDetails: Bool = false
     @State private var copiedIP: Bool = false
+    @State private var headerHeight: CGFloat = 0
+    @State private var bodyContentHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
+
+    private func emitDesiredHeight() {
+        guard headerHeight > 0, bodyContentHeight > 0 else { return }
+        let total = ceil(headerHeight + bodyContentHeight + footerHeight + 2)
+        store.onDesiredHeightChange?(total)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1119,8 +1209,11 @@ struct MonitorDashboardView: View {
             .padding(.horizontal, 14)
             .padding(.top, 12)
             .padding(.bottom, 10)
+            .background(GeometryReader { g in
+                Color.clear.preference(key: HeaderHeightKey.self, value: g.size.height)
+            })
 
-            Divider()
+            Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
@@ -1142,15 +1235,19 @@ struct MonitorDashboardView: View {
                         } else {
                             VStack(spacing: 10) {
                                 ProgressView()
+                                    .tint(WidgetPalette.brandBlue)
                                 Text("正在拉取云端与节点实时数据...")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(WidgetPalette.inkSecondary)
                             }
                             .frame(maxWidth: .infinity, minHeight: 240)
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: BodyContentHeightKey.self, value: g.size.height)
+                    })
                 }
                 .clipped()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1163,15 +1260,36 @@ struct MonitorDashboardView: View {
             }
 
             if let s = store.status {
-                Divider()
+                Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
                 footerView(s)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: FooterHeightKey.self, value: g.size.height)
+                    })
             }
         }
         .frame(width: 388)
         .frame(maxHeight: .infinity)
-        .background(Color(NSColor.windowBackgroundColor).opacity(store.isPinned ? 0.96 : 1.0))
+        .background(WidgetPalette.canvasBg.opacity(store.isPinned ? 0.96 : 1.0))
+        .onPreferenceChange(HeaderHeightKey.self) { val in
+            if abs(headerHeight - val) > 0.5 {
+                headerHeight = val
+                emitDesiredHeight()
+            }
+        }
+        .onPreferenceChange(BodyContentHeightKey.self) { val in
+            if abs(bodyContentHeight - val) > 0.5 {
+                bodyContentHeight = val
+                emitDesiredHeight()
+            }
+        }
+        .onPreferenceChange(FooterHeightKey.self) { val in
+            if abs(footerHeight - val) > 0.5 {
+                footerHeight = val
+                emitDesiredHeight()
+            }
+        }
     }
 
     private func friendlyRegionName(_ region: String) -> String {
@@ -1198,25 +1316,49 @@ struct MonitorDashboardView: View {
         }
     }
 
+    private func friendlyBillingWindow(month: String, daysLeft: Double) -> String {
+        let monthPart: String
+        if let dash = month.lastIndex(of: "-") {
+            let raw = String(month[month.index(after: dash)...])
+            if let m = Int(raw), m >= 1 && m <= 12 {
+                monthPart = "\(m) 月账期"
+            } else {
+                monthPart = month
+            }
+        } else {
+            monthPart = month
+        }
+        let remPart: String
+        if daysLeft < 1.0 {
+            let hours = max(1, Int(round(daysLeft * 24.0)))
+            remPart = "剩 \(hours) 小时重置"
+        } else {
+            let days = max(1, Int(round(daysLeft)))
+            remPart = "剩 \(days) 天重置"
+        }
+        return "\(monthPart) · \(remPart)"
+    }
+
     private var headerView: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("免费云节点监控")
                     .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(WidgetPalette.inkPrimary)
                 if let s = store.status {
                     HStack(spacing: 6) {
                         if s.vm_status == "UNKNOWN" {
                             Text("状态未知")
                                 .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(WidgetPalette.inkSecondary)
                         } else {
                             Text(friendlyRegionName(s.region))
                                 .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(WidgetPalette.inkSecondary)
                             if ["TERMINATED", "STOPPED", "STOPPING", "SUSPENDED"].contains(s.vm_status) {
                                 Text("· 已关机")
                                     .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(WidgetPalette.inkSecondary)
                             } else if !s.external_ip.isEmpty {
                                 Button {
                                     copyIPAddress(s.external_ip)
@@ -1230,24 +1372,30 @@ struct MonitorDashboardView: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(
-                                        (copiedIP ? Color.green : Color.secondary).opacity(0.13),
+                                        copiedIP ? WidgetPalette.safeTint.opacity(0.14) : WidgetPalette.tintSurface,
                                         in: Capsule()
                                     )
-                                    .foregroundStyle(copiedIP ? Color.green : Color.secondary)
+                                    .overlay(
+                                        Capsule().stroke(
+                                            copiedIP ? WidgetPalette.safeTint.opacity(0.28) : WidgetPalette.cardBorder,
+                                            lineWidth: 1
+                                        )
+                                    )
+                                    .foregroundStyle(copiedIP ? WidgetPalette.safeTint : WidgetPalette.brandBlue)
                                 }
                                 .buttonStyle(.plain)
                                 .help("点击复制节点公网 IP（不在主界面明文显示，截图更安心）")
                             } else {
                                 Text("· 无公网 IP")
                                     .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(WidgetPalette.inkSecondary)
                             }
                         }
                     }
                 } else {
                     Text("等待初始化")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetPalette.inkSecondary)
                 }
             }
 
@@ -1262,9 +1410,18 @@ struct MonitorDashboardView: View {
             } label: {
                 Image(systemName: store.isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 12))
-                    .foregroundStyle(store.isPinned ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(store.isPinned ? WidgetPalette.brandBlue : WidgetPalette.inkSecondary)
                     .frame(width: 28, height: 28)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        store.isPinned ? WidgetPalette.brandSoftBg : WidgetPalette.tintSurface,
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8).stroke(
+                            store.isPinned ? WidgetPalette.brandSoftBorder : WidgetPalette.cardBorder,
+                            lineWidth: 1
+                        )
+                    )
             }
             .buttonStyle(.plain)
             .help(store.isPinned ? "取消桌面悬浮固定" : "钉在桌面做悬浮小组件")
@@ -1274,14 +1431,16 @@ struct MonitorDashboardView: View {
             } label: {
                 Group {
                     if store.isRefreshing {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).tint(WidgetPalette.brandBlue)
                     } else {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(WidgetPalette.inkSecondary)
                     }
                 }
                 .frame(width: 28, height: 28)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .background(WidgetPalette.tintSurface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(WidgetPalette.cardBorder, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .disabled(store.isRefreshing)
@@ -1291,10 +1450,10 @@ struct MonitorDashboardView: View {
 
     private func refreshFeedbackBar(text: String, isRefreshing: Bool) -> some View {
         let isWarn = text.contains("超时") || text.contains("失败") || text.contains("错误") || text.contains("无法")
-        let tint: Color = isRefreshing ? Color.accentColor : (isWarn ? Color.orange : Color.green)
+        let tint: Color = isRefreshing ? WidgetPalette.brandBlue : (isWarn ? WidgetPalette.warnTint : WidgetPalette.safeTint)
         return HStack(spacing: 6) {
             if isRefreshing {
-                ProgressView().controlSize(.mini)
+                ProgressView().controlSize(.mini).tint(tint)
             } else {
                 Image(systemName: isWarn ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 11))
@@ -1302,13 +1461,13 @@ struct MonitorDashboardView: View {
             }
             Text(text)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isRefreshing ? Color.secondary : tint)
+                .foregroundStyle(isRefreshing ? WidgetPalette.inkSecondary : tint)
                 .lineLimit(2)
             Spacer()
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
-        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .background(isRefreshing ? WidgetPalette.brandSoftBg.opacity(0.65) : tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func statusCapsule(_ s: VPSStatus) -> some View {
@@ -1337,30 +1496,39 @@ struct MonitorDashboardView: View {
         } else {
             label = "需要留意"
         }
-        let color: Color = s.health_ok ? .green : (critical ? .red : .orange)
+        let dotColor: Color = s.health_ok ? WidgetPalette.safeTint : (critical ? WidgetPalette.dangerTint : WidgetPalette.warnTint)
+        let bgColor: Color = s.health_ok ? WidgetPalette.tintSurface : dotColor.opacity(0.12)
+        let fgColor: Color = s.health_ok ? WidgetPalette.inkSecondary : dotColor
         return HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7)
+            Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
             Text(label).font(.system(size: 11, weight: .medium))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(color.opacity(0.13), in: Capsule())
-        .foregroundStyle(color)
+        .background(bgColor, in: Capsule())
+        .overlay(
+            Capsule().stroke(s.health_ok ? WidgetPalette.cardBorder : dotColor.opacity(0.24), lineWidth: 1)
+        )
+        .foregroundStyle(fgColor)
     }
 
     private func alertBanner(alerts: [String]) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(alerts, id: \.self) { item in
                 HStack(alignment: .top, spacing: 5) {
-                    Text("⚠️").font(.system(size: 11))
-                    Text(item).font(.system(size: 11, weight: .medium))
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WidgetPalette.dangerTint)
+                    Text(item)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(WidgetPalette.dangerTint)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
-        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.red.opacity(0.35), lineWidth: 1))
+        .background(WidgetPalette.dangerTint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(WidgetPalette.dangerTint.opacity(0.28), lineWidth: 1))
     }
 
     private func summarizeError(_ raw: String) -> String {
@@ -1419,10 +1587,11 @@ struct MonitorDashboardView: View {
                 .padding(.top, 2)
             }
         }
-        .foregroundStyle(Color.orange)
+        .foregroundStyle(WidgetPalette.warnTint)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+        .background(WidgetPalette.warnTint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(WidgetPalette.warnTint.opacity(0.24), lineWidth: 1))
     }
 
     private func trafficCard(_ s: VPSStatus) -> some View {
@@ -1433,64 +1602,77 @@ struct MonitorDashboardView: View {
         let warnRatio = s.limit_gib > 0 ? min(1.0, max(0.0, s.warn_gib / s.limit_gib)) : 0.95
         let isWarn = s.warned == 1 || (displayUsed.map { s.warn_gib > 0 && $0 >= s.warn_gib } ?? false)
         let tripConfirmed = s.tripped == 1 && s.xui_active != nil
-        let barColor: Color = displayUsed == nil ? .gray : (tripConfirmed || ratio >= 1.0 ? .red : (s.tripped == 1 || isWarn ? .orange : .green))
-        let daysStr = String(format: "%.1f", s.days_until_utc_reset)
+        let isDanger = tripConfirmed || ratio >= 1.0
+        let pctColor: Color = displayUsed == nil ? WidgetPalette.inkTertiary : (isDanger ? WidgetPalette.dangerTint : (s.tripped == 1 || isWarn ? WidgetPalette.warnTint : WidgetPalette.brandBlue))
+        let barGradient: LinearGradient = {
+            if displayUsed == nil {
+                return LinearGradient(colors: [WidgetPalette.inkTertiary.opacity(0.5)], startPoint: .leading, endPoint: .trailing)
+            }
+            if isDanger {
+                return LinearGradient(colors: [WidgetPalette.dangerTint.opacity(0.85), WidgetPalette.dangerTint], startPoint: .leading, endPoint: .trailing)
+            }
+            if s.tripped == 1 || isWarn {
+                return LinearGradient(colors: [WidgetPalette.warnTint.opacity(0.85), WidgetPalette.warnTint], startPoint: .leading, endPoint: .trailing)
+            }
+            return LinearGradient(colors: [WidgetPalette.brandBlueLight, WidgetPalette.brandBlue], startPoint: .leading, endPoint: .trailing)
+        }()
 
         return cardBox {
             HStack(spacing: 6) {
                 Text("本月免费流量")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(WidgetPalette.inkPrimary)
                 if calActive {
                     Text("官方已校准")
                         .font(.system(size: 9, weight: .semibold))
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(Color.green.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.green)
+                        .background(WidgetPalette.brandSoftBg, in: Capsule())
+                        .foregroundStyle(WidgetPalette.brandBlue)
                 }
                 Spacer()
-                Text("\(s.month_utc) · 剩 \(daysStr) 天重置")
+                Text(friendlyBillingWindow(month: s.month_utc, daysLeft: s.days_until_utc_reset))
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
                     .help("按 Google Cloud 太平洋时间每月 1 号自动清零")
             }
 
             HStack(alignment: .lastTextBaseline, spacing: 5) {
                 Text(displayUsed.map { String(format: "%.1f", $0) } ?? "--")
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .font(.system(size: 27, weight: .bold, design: .rounded))
                     .monospacedDigit()
+                    .foregroundStyle(WidgetPalette.inkPrimary)
                 Text(String(format: "GB / %.0f GB", s.limit_gib))
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 1) {
                     Text(displayUsed.map { String(format: "剩余 %.1f GB", max(0.0, s.limit_gib - $0)) } ?? "剩余 --")
                         .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(WidgetPalette.inkPrimary)
                     Text(displayUsed == nil ? "--" : String(format: "已用 %.1f%%", ratio * 100))
                         .font(.system(size: 10, weight: .semibold))
                         .monospacedDigit()
-                        .foregroundStyle(barColor)
+                        .foregroundStyle(pctColor)
                 }
             }
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.secondary.opacity(0.16))
+                        .fill(WidgetPalette.tintSurface)
                     RoundedRectangle(cornerRadius: 5)
-                        .fill(barColor)
-                        .frame(width: displayUsed == nil ? 0 : max(6, geo.size.width * ratio))
+                        .fill(barGradient)
+                        .frame(width: displayUsed == nil ? 0 : max(8, geo.size.width * ratio))
                     Rectangle()
-                        .fill(Color.primary.opacity(0.28))
+                        .fill(WidgetPalette.warnTint.opacity(isWarn ? 0.85 : 0.45))
                         .frame(width: 1.5, height: 10)
                         .offset(x: max(0, geo.size.width * warnRatio - 0.75))
                 }
             }
             .frame(height: 10)
-            .help(String(format: "竖线位置为预警线（%.0f GB），满 %.0f GB 自动断流", s.warn_gib, s.limit_gib))
+            .help(String(format: "浅橙色刻度为预警线（%.0f GB），满 %.0f GB 自动断流", s.warn_gib, s.limit_gib))
 
             if calActive {
                 let exemptVal = s.exempt_hit_gib ?? 0.0
@@ -1499,37 +1681,37 @@ struct MonitorDashboardView: View {
                 if let shared = s.shared_extra_gib, shared > 0 {
                     Text(String(format: "同账号他机共用 %.1f GB，已自动收紧安全额度（核准至 %@）", shared, cutoff))
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(WidgetPalette.warnTint)
                 } else if exemptVal > 0 {
                     let capNote = s.calibration_capped == true ? " · 已达安全上限" : ""
                     Text(String(format: "已剔除 %.1f GB 免计费流量（总出站 %.1f GB · 核准至 %@）%@", exemptVal, rawVal, cutoff, capNote))
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetPalette.inkSecondary)
                 } else {
                     Text("已与官方账单核对一致（截至 \(cutoff)）")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetPalette.inkSecondary)
                 }
                 if let otherPaid = s.other_paid_egress_gib, otherPaid > 0 {
                     Text(String(format: "另含 %.2f GB 非免费池流量（已单独剔除）", otherPaid))
                         .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(WidgetPalette.warnTint)
                 }
             } else if let status = s.calibration_status, status == "waiting_24h_settlement" {
                 Text("按服务器实时统计，官方账单满 24 小时后自动核准")
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
             } else if let status = s.calibration_status, status == "waiting_billing_table" {
                 Text("按服务器实时统计，待官方账单表就绪后自动核准")
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
             } else {
                 Text(String(format: "达 %.0f GB 提醒 · 满 %.0f GB 自动断流防扣费", s.warn_gib, s.limit_gib))
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: 12) {
                 let xui = xuiMeta(s)
                 miniPill(xui.title, active: s.xui_active, critical: xui.critical)
                     .help("3X-UI 代理服务")
@@ -1537,7 +1719,9 @@ struct MonitorDashboardView: View {
                     .help("gcp-egress-guard 网卡守护")
                 miniPill(s.state_ok == true ? "统计正常" : (s.state_ok == false ? "统计异常" : "统计未知"), active: s.state_ok)
                     .help("服务器流量计数状态")
+                Spacer()
             }
+            .padding(.top, 1)
         }
     }
 
@@ -1574,23 +1758,17 @@ struct MonitorDashboardView: View {
     }
 
     private func miniPill(_ title: String, active: Bool?, critical: Bool = false) -> some View {
-        let color: Color
-        if critical {
-            color = .red
-        } else if active == true {
-            color = .green
-        } else if active == false {
-            color = .orange
-        } else {
-            color = .gray
-        }
+        let abnormal = critical || active == false
+        let dotColor: Color = critical ? WidgetPalette.dangerTint : (active == true ? WidgetPalette.safeTint : (active == false ? WidgetPalette.warnTint : WidgetPalette.inkTertiary))
         return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(title).font(.system(size: 10, weight: .medium))
+            Circle().fill(dotColor).frame(width: 5.5, height: 5.5)
+            Text(title)
+                .font(.system(size: 10.5, weight: abnormal ? .medium : .regular))
+                .foregroundStyle(abnormal ? dotColor : WidgetPalette.inkSecondary)
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(color.opacity(0.1), in: Capsule())
+        .padding(.horizontal, abnormal ? 7 : 0)
+        .padding(.vertical, abnormal ? 2.5 : 0)
+        .background(abnormal ? dotColor.opacity(0.11) : Color.clear, in: Capsule())
     }
 
     private func formatCurrency(_ value: Double, currency: String) -> String {
@@ -1701,19 +1879,13 @@ struct MonitorDashboardView: View {
         let useBQ = s.billing_source == "bigquery" && s.billing_gross_cost != nil
         return cardBox {
             HStack(spacing: 6) {
-                Text(useBQ ? "本月账单" : "本月费用估算")
+                Text(useBQ ? "本月账单 · 官方实账" : "本月费用估算 · 公开价粗估")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text(useBQ ? "官方实账" : "按公开价粗估")
-                    .font(.system(size: 9, weight: .semibold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background((useBQ ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
-                    .foregroundStyle(useBQ ? Color.green : Color.secondary)
+                    .foregroundStyle(WidgetPalette.inkPrimary)
                 Spacer()
                 Text(useBQ ? "校准于 \(syncHHMM(s.billing_synced_at))" : "仅供参考")
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
             }
 
             if useBQ {
@@ -1726,52 +1898,50 @@ struct MonitorDashboardView: View {
                 let isZeroNet = net <= threshold
                 let categories = groupedBillingCategories(items: s.billing_sku_items ?? [], currency: cur)
 
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .lastTextBaseline, spacing: 8) {
                     Text("本月需自付")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(WidgetPalette.inkSecondary)
                     Spacer()
                     if isZeroNet {
-                        Text("零现金支出")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.14), in: Capsule())
-                            .foregroundStyle(Color.green)
+                        Text("无需自掏腰包")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(WidgetPalette.inkTertiary)
                     }
                     Text(formatCurrency(net, currency: cur))
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(isZeroNet ? Color.green : Color.orange)
+                        .foregroundStyle(isZeroNet ? WidgetPalette.safeTint : WidgetPalette.warnTint)
                 }
 
                 HStack(spacing: 0) {
-                    summaryMetric("账面原价", formatCurrency(gross, currency: cur), tint: .primary)
-                    Divider().frame(height: 26)
-                    summaryMetric("免费已省", formatCurrency(freeCredit, currency: cur), tint: freeCredit < -threshold ? .green : .secondary)
-                    Divider().frame(height: 26)
-                    summaryMetric("赠金已抵", formatCurrency(promoAndOther, currency: cur), tint: promoAndOther < -threshold ? .green : .secondary)
+                    summaryMetric("账面原价", formatCurrency(gross, currency: cur), tint: WidgetPalette.inkPrimary)
+                    Rectangle().fill(WidgetPalette.hairline).frame(width: 1, height: 24)
+                    summaryMetric("免费已省", formatCurrency(freeCredit, currency: cur), tint: freeCredit < -threshold ? WidgetPalette.brandBlue : WidgetPalette.inkSecondary)
+                    Rectangle().fill(WidgetPalette.hairline).frame(width: 1, height: 24)
+                    summaryMetric("赠金已抵", formatCurrency(promoAndOther, currency: cur), tint: promoAndOther < -threshold ? WidgetPalette.brandBlue : WidgetPalette.inkSecondary)
                 }
-                .padding(.vertical, 7)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.vertical, 8)
+                .background(WidgetPalette.tintSurface, in: RoundedRectangle(cornerRadius: 9))
 
                 if !categories.isEmpty {
                     Button {
                         showBillingBreakdown.toggle()
                     } label: {
-                        HStack(spacing: 5) {
-                            Text(showBillingBreakdown ? "收起费用构成" : "查看费用构成（\(categories.count) 项）")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.primary)
-                            Image(systemName: showBillingBreakdown ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(showBillingBreakdown ? "收起费用构成" : "查看费用构成")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(WidgetPalette.inkPrimary)
                             Spacer()
-                            Text("算力 / 硬盘 / 流量")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
+                            Text("\(categories.count) 项")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(WidgetPalette.inkSecondary)
+                            Image(systemName: showBillingBreakdown ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(WidgetPalette.inkTertiary)
                         }
                         .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -1782,42 +1952,43 @@ struct MonitorDashboardView: View {
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(cat.title)
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(.primary)
+                                            .foregroundStyle(WidgetPalette.inkPrimary)
                                         Text(cat.subtitle)
                                             .font(.system(size: 9.5))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(WidgetPalette.inkTertiary)
                                     }
                                     Spacer()
                                     if cat.afterFree <= threshold {
                                         Text("已全免 · \(formatCurrency(0, currency: cat.currency))")
                                             .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(WidgetPalette.inkSecondary)
                                     } else if isZeroNet {
                                         Text("赠金抵扣 · \(formatCurrency(cat.afterFree, currency: cat.currency))")
                                             .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(WidgetPalette.inkSecondary)
                                     } else {
                                         Text(formatCurrency(cat.afterFree, currency: cat.currency))
                                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(WidgetPalette.warnTint)
                                     }
                                 }
                             }
 
                             if let items = s.billing_sku_items, !items.isEmpty {
-                                Divider().padding(.vertical, 2)
+                                Rectangle().fill(WidgetPalette.hairline).frame(height: 1).padding(.vertical, 2)
                                 Button {
                                     showRawSKUs.toggle()
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(showRawSKUs ? "隐藏原始英文 SKU 明细" : "查看原始英文 SKU 明细")
                                             .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
-                                        Image(systemName: showRawSKUs ? "chevron.up" : "chevron.down")
-                                            .font(.system(size: 8))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(WidgetPalette.inkTertiary)
                                         Spacer()
+                                        Image(systemName: showRawSKUs ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 8.5))
+                                            .foregroundStyle(WidgetPalette.inkTertiary)
                                     }
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
 
@@ -1828,17 +1999,17 @@ struct MonitorDashboardView: View {
                                             HStack(alignment: .top, spacing: 6) {
                                                 Text(desc)
                                                     .font(.system(size: 9.5, design: .monospaced))
-                                                    .foregroundStyle(.secondary)
+                                                    .foregroundStyle(WidgetPalette.inkSecondary)
                                                     .textSelection(.enabled)
                                                 Spacer()
                                                 Text(formatCurrency(item.net_cost ?? 0, currency: item.currency ?? cur))
                                                     .font(.system(size: 9.5, design: .monospaced))
-                                                    .foregroundStyle(.secondary)
+                                                    .foregroundStyle(WidgetPalette.inkSecondary)
                                             }
                                         }
                                     }
                                     .padding(7)
-                                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                                    .background(WidgetPalette.tintSurface, in: RoundedRectangle(cornerRadius: 7))
                                 }
                             }
                         }
@@ -1847,9 +2018,10 @@ struct MonitorDashboardView: View {
                 }
 
                 if !s.credit_note.isEmpty {
+                    Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
                     Text("赠金备注：\(s.credit_note)")
                         .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetPalette.inkTertiary)
                         .lineLimit(2)
                 }
             } else {
@@ -1861,15 +2033,15 @@ struct MonitorDashboardView: View {
                     diskTypes.allSatisfy { $0 == "pd-standard" } && (s.disk_size_gb ?? 999) <= 30
                 let addrKnown = s.addr_ok ?? s.addr_snap_ok ?? false
 
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .lastTextBaseline, spacing: 8) {
                     Text("当月预计费用")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(WidgetPalette.inkSecondary)
                     Spacer()
                     Text(s.est_total_gross_usd.map { String(format: "约 $%.2f", $0) } ?? "暂无法估算")
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(s.est_total_gross_usd == 0 ? Color.green : Color.orange)
+                        .foregroundStyle(s.est_total_gross_usd == 0 ? WidgetPalette.safeTint : WidgetPalette.warnTint)
                 }
 
                 VStack(spacing: 5) {
@@ -1911,9 +2083,10 @@ struct MonitorDashboardView: View {
                     if s.billing_status == "error", let err = s.billing_error, !err.isEmpty { return "账单同步失败，已回退公开价粗估。" }
                     return "尚未开启官方实账同步，当前按公开价粗估。"
                 }()
+                Rectangle().fill(WidgetPalette.hairline).frame(height: 1)
                 Text(s.credit_note.isEmpty ? bqHint : "\(bqHint)赠金备注：\(s.credit_note)")
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkTertiary)
                     .lineLimit(2)
             }
         }
@@ -1923,9 +2096,9 @@ struct MonitorDashboardView: View {
         VStack(spacing: 2) {
             Text(title)
                 .font(.system(size: 9.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(WidgetPalette.inkSecondary)
             Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(tint)
         }
@@ -1934,11 +2107,11 @@ struct MonitorDashboardView: View {
 
     private func billRow(_ title: String, _ value: String, good: Bool) -> some View {
         HStack {
-            Text(title).font(.system(size: 11)).foregroundStyle(.primary)
+            Text(title).font(.system(size: 11)).foregroundStyle(WidgetPalette.inkPrimary)
             Spacer()
             Text(value)
                 .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(good ? Color.secondary : Color.orange)
+                .foregroundStyle(good ? WidgetPalette.inkSecondary : WidgetPalette.warnTint)
         }
     }
 
@@ -1964,21 +2137,19 @@ struct MonitorDashboardView: View {
                 HStack(spacing: 6) {
                     Image(systemName: allGuardrailsOK ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                         .font(.system(size: 12))
-                        .foregroundStyle(allGuardrailsOK ? Color.green : Color.orange)
+                        .foregroundStyle(allGuardrailsOK ? WidgetPalette.safeTint : WidgetPalette.warnTint)
                     Text("免费防扣费体检")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(WidgetPalette.inkPrimary)
                     Spacer()
-                    Text(allGuardrailsOK ? "4 项全部正常" : "需留意")
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background((allGuardrailsOK ? Color.green : Color.orange).opacity(0.13), in: Capsule())
-                        .foregroundStyle(allGuardrailsOK ? Color.green : Color.orange)
+                    Text(allGuardrailsOK ? "4 项正常" : "需留意")
+                        .font(.system(size: 10.5, weight: allGuardrailsOK ? .regular : .semibold))
+                        .foregroundStyle(allGuardrailsOK ? WidgetPalette.inkSecondary : WidgetPalette.warnTint)
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(WidgetPalette.inkTertiary)
                 }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("核查区域/机型、网络层级、闲置 IP 与硬盘快照四项收费红线")
@@ -1986,7 +2157,7 @@ struct MonitorDashboardView: View {
             if !expanded {
                 Text("\(friendlyRegionName(s.region)) · 免费微型机 · 标准流量层 · 无额外收费项")
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 7) {
                     tile(
@@ -2016,11 +2187,11 @@ struct MonitorDashboardView: View {
                     let swapText = s.swap_used_mb.map { "虚拟内存 \($0) MB" } ?? "虚拟内存 --"
                     Text("服务器内存 \(pct)%（\(mu)/\(mt) MB）· \(swapText)")
                         .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetPalette.inkTertiary)
                 } else {
                     Text("服务器内存 --")
                         .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetPalette.inkTertiary)
                 }
             }
         }
@@ -2028,7 +2199,7 @@ struct MonitorDashboardView: View {
 
     private func tile(_ title: String, _ value: String, ok: Bool?) -> some View {
         let icon = ok == nil ? "questionmark.circle.fill" : (ok == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-        let color: Color = ok == nil ? .orange : (ok == true ? .green : .red)
+        let color: Color = ok == nil ? WidgetPalette.warnTint : (ok == true ? WidgetPalette.safeTint : WidgetPalette.dangerTint)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
@@ -2036,17 +2207,17 @@ struct MonitorDashboardView: View {
                     .foregroundStyle(color)
                 Text(title)
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetPalette.inkSecondary)
             }
             Text(value)
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(WidgetPalette.inkPrimary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(8)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .background(WidgetPalette.tintSurface, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func actionsCard(_ s: VPSStatus) -> some View {
@@ -2065,7 +2236,7 @@ struct MonitorDashboardView: View {
             if let notice = store.actionNotice {
                 Text(notice)
                     .font(.system(size: 11))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(WidgetPalette.warnTint)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -2087,13 +2258,15 @@ struct MonitorDashboardView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11))
-                        Text(store.isOpeningPanel ? "正在连接..." : "打开管理后台")
                             .font(.system(size: 11, weight: .medium))
+                        Text(store.isOpeningPanel ? "正在连接..." : "打开管理后台")
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.vertical, 7.5)
+                    .foregroundStyle(WidgetPalette.brandBlue)
+                    .background(WidgetPalette.brandSoftBg, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(WidgetPalette.brandSoftBorder, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isOpeningPanel)
@@ -2102,17 +2275,20 @@ struct MonitorDashboardView: View {
                     store.confirmAndToggleVM()
                 } label: {
                     let title = !canToggle ? "状态未知" : (canStop ? "应急关机" : "启动服务器")
-                    let fg: Color = canStop ? .red : (canStart ? .green : .gray)
+                    let fg: Color = canStop ? WidgetPalette.dangerTint : (canStart ? WidgetPalette.safeTint : WidgetPalette.inkTertiary)
+                    let bg: Color = canStop ? WidgetPalette.dangerTint.opacity(0.06) : (canStart ? WidgetPalette.safeTint.opacity(0.10) : WidgetPalette.tintSurface)
+                    let border: Color = canStop ? WidgetPalette.dangerTint.opacity(0.24) : (canStart ? WidgetPalette.safeTint.opacity(0.28) : WidgetPalette.cardBorder)
                     HStack(spacing: 5) {
                         Image(systemName: "power")
                             .font(.system(size: 11, weight: .medium))
                         Text(store.isMutatingVM ? "执行中..." : title)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(fg.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.vertical, 7.5)
                     .foregroundStyle(fg)
+                    .background(bg, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(border, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isMutatingVM || !canToggle)
@@ -2129,8 +2305,10 @@ struct MonitorDashboardView: View {
                     .font(.system(size: 11, weight: .medium))
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.vertical, 6.5)
+            .foregroundStyle(WidgetPalette.inkSecondary)
+            .background(WidgetPalette.cardBg, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(WidgetPalette.cardBorder, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -2140,7 +2318,7 @@ struct MonitorDashboardView: View {
         return HStack {
             Text("更新于 \(shortTime) · 每 15 分钟自动刷新")
                 .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(WidgetPalette.inkTertiary)
                 .help("完整更新时间：\(s.updated_at)")
             Spacer()
             Button("退出") {
@@ -2149,7 +2327,7 @@ struct MonitorDashboardView: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 10))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(WidgetPalette.inkTertiary)
         }
     }
 
@@ -2157,8 +2335,9 @@ struct MonitorDashboardView: View {
         VStack(alignment: .leading, spacing: 8, content: content)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(11)
-            .background(Color(NSColor.controlBackgroundColor).opacity(0.78), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.06), lineWidth: 1))
+            .background(WidgetPalette.cardBg, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(WidgetPalette.cardBorder, lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.03), radius: 4, x: 0, y: 1)
     }
 }
 
@@ -2171,6 +2350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var popover: NSPopover!
     private var floatingPanel: NSPanel?
     private let store = MonitorStore()
+    private var desiredHeight: CGFloat = 565
 
     static func main() {
         let app = NSApplication.shared
@@ -2180,9 +2360,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         app.run()
     }
 
-    private func preferredContentHeight() -> CGFloat {
+    private func preferredMaxHeight() -> CGFloat {
         let screenH = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
-        return min(660, max(480, floor(screenH - 90)))
+        return min(680, max(480, floor(screenH - 90)))
+    }
+
+    private func clampedPopoverHeight() -> CGFloat {
+        min(preferredMaxHeight(), max(420, desiredHeight))
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2198,7 +2382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let popHC = NSHostingController(rootView: MonitorDashboardView(store: store))
         popHC.sizingOptions = []
         pop.contentViewController = popHC
-        pop.contentSize = NSSize(width: 388, height: preferredContentHeight())
+        pop.contentSize = NSSize(width: 388, height: min(565, preferredMaxHeight()))
         self.popover = pop
 
         store.onStatusChange = { [weak self] in
@@ -2206,6 +2390,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         store.onPinToggle = { [weak self] pinned in
             self?.handlePinChange(pinned: pinned)
+        }
+        store.onDesiredHeightChange = { [weak self] total in
+            guard let self else { return }
+            let clamped = min(self.preferredMaxHeight(), max(420, total))
+            self.desiredHeight = clamped
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let pop = self.popover else { return }
+                if abs(pop.contentSize.height - clamped) > 2 {
+                    pop.contentSize = NSSize(width: 388, height: clamped)
+                }
+            }
         }
 
         updateStatusItemTitle()
@@ -2263,8 +2458,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            store.loadCacheIfNewer()
             store.openTrigger += 1
-            popover.contentSize = NSSize(width: 388, height: preferredContentHeight())
+            popover.contentSize = NSSize(width: 388, height: clampedPopoverHeight())
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -2280,8 +2476,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showFloatingPanel() {
+        store.loadCacheIfNewer()
         if floatingPanel == nil {
-            let panelHeight = preferredContentHeight()
+            let panelHeight = clampedPopoverHeight()
             let panel = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 388, height: panelHeight),
                 styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
