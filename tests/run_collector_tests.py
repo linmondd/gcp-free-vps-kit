@@ -967,6 +967,71 @@ def test_credit_balance_anchor_and_bq_deduction():
         assert p["credit_balance_remaining"] == 257.75
 
 
+def test_traffic_history_24h_7d_30d_merge_and_fallback():
+    bq = _load_bq()
+    m = load_module()
+    with tempfile.TemporaryDirectory() as td:
+        fake_cfg = pathlib.Path(td) / "ssh_config"
+        fake_cfg.write_text("x")
+        m.SSH_CONFIG = fake_cfg
+        output = (
+            "---STATE---\nMONTH_PT=2026-12\nUSED_BYTES=5368709120\nWARNED=0\nTRIPPED=0\n__STATE_RC__=0\n"
+            "---CONF---\n---CHECKPOINTS---\nMONTH_PT=2026-12\n2026-12-24=1073741824:1798099200\n2026-12-25=3221225472:1798185600\n"
+            "---CALIBRATION---\n"
+            "---HISTORY---\nH:2026-12-26T10=1073741824\nH:bad=999\nD:2026-12-26=2147483648\n"
+            "---MEM---\n---SVC---\nXUI=active\nGUARD=active\n"
+        )
+        m.run_cmd = lambda *a, **k: (0, output, "")
+        parsed = m.fetch_vps_ssh(190 * GIB, 200 * GIB)
+        assert parsed["vps_hourly_utc"] == {"2026-12-26T10": 1 * GIB}, parsed["vps_hourly_utc"]
+        assert parsed["vps_daily_utc"] == {"2026-12-26": 2 * GIB}, parsed["vps_daily_utc"]
+
+    # Hybrid VPS live + BigQuery backfill (UTC+8 local time)
+    cst = timezone(timedelta(hours=8))
+    now_local = datetime(2026, 12, 26, 22, 30, 0, tzinfo=cst)
+    # 2026-12-26T13Z == 21:00 CST, 2026-12-26T14Z == 22:00 CST
+    hist = bq.build_traffic_history(
+        now_local,
+        vps_hourly_utc={"2026-12-26T13": 2 * GIB, "2026-12-26T14": 1 * GIB},
+        vps_daily_utc={"2026-12-26": 5 * GIB},
+        bq_egress_buckets=[
+            # Covers 2026-12-26 18:00-20:00 CST (2 hours, split 0.5 GiB each)
+            {"start": "2026-12-26T10:00:00Z", "end": "2026-12-26T12:00:00Z", "bytes": 1 * GIB},
+            # Overlaps 21:00 CST where VPS live says 2.0 GiB -> VPS must win without double count!
+            {"start": "2026-12-26T13:00:00Z", "end": "2026-12-26T14:00:00Z", "bytes": 1 * GIB},
+            # Earlier day (Dec 24)
+            {"start": "2026-12-24T00:00:00Z", "end": "2026-12-24T02:00:00Z", "bytes": 6 * GIB},
+        ],
+    )
+    assert len(hist["hourly_24h"]) == 24
+    assert len(hist["daily_7d"]) == 7
+    assert len(hist["daily_30d"]) == 30
+    assert hist["source_24h"] == "vps_and_bq", hist["source_24h"]
+    assert hist["source_daily"] == "bq_and_live", hist["source_daily"]
+    h_map = {p["key"]: p["gib"] for p in hist["hourly_24h"]}
+    assert h_map["2026-12-26T18"] == 0.5 and h_map["2026-12-26T19"] == 0.5, h_map
+    assert h_map["2026-12-26T21"] == 2.0, "VPS live must win over BQ without double-counting"
+    assert h_map["2026-12-26T22"] == 1.0
+    d_map = {p["key"]: p["gib"] for p in hist["daily_30d"]}
+    assert d_map["2026-12-24"] == 6.0
+    assert d_map["2026-12-26"] == 5.0, "today must use max(BQ today, VPS today)"
+
+    # Zero-BQ fallback using daily_checkpoints diffs
+    hist_cp = bq.build_traffic_history(
+        now_local,
+        vps_hourly_utc={},
+        vps_daily_utc={},
+        daily_checkpoints_pt={"2026-12-24": (1 * GIB, None), "2026-12-25": (4 * GIB, None)},
+        live_used_bytes=6 * GIB,
+        checkpoints_month_pt="2026-12",
+        current_month_pt="2026-12",
+        bq_egress_buckets=[],
+    )
+    assert hist_cp["source_daily"] == "checkpoints", hist_cp["source_daily"]
+    cp_map = {p["key"]: p["gib"] for p in hist_cp["daily_7d"]}
+    assert cp_map["2026-12-24"] == 3.0 and cp_map["2026-12-26"] == 2.0, cp_map
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

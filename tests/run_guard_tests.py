@@ -81,6 +81,7 @@ class GuardCase:
 for arg in "$@"; do
   case "$arg" in
     '+%Y-%m') printf '%s\\n' "$MOCK_NOW_MONTH"; exit 0 ;;
+    '+%Y-%m-%dT%H') printf '%s\\n' "${MOCK_NOW_HOUR_UTC:-${MOCK_NOW_DATE:-${MOCK_NOW_MONTH}-15}T12}"; exit 0 ;;
     '+%Y-%m-%d') printf '%s\\n' "${MOCK_NOW_DATE:-${MOCK_NOW_MONTH}-15}"; exit 0 ;;
     '+%s') printf '%s\\n' "${MOCK_NOW_EPOCH:-1797778000}"; exit 0 ;;
   esac
@@ -784,6 +785,58 @@ def test_calibration_display_mode_ignores_file(case: GuardCase) -> None:
     assert "exempt_bytes=" not in r.stdout, r.stdout
 
 
+def test_usage_history_hourly_daily_and_cross_month(case: GuardCase) -> None:
+    hist = case.state.parent / "usage_history"
+    case.xui_active.write_text("1")
+    case.set_raw("ens4", 1000)
+    case.write_state(MONTH_PT="2026-12", LAST_RAW=1000, USED_BYTES=10)
+
+    # DRY_RUN must not create or mutate usage_history
+    r_dry = case.run(extra_env={"DRY_RUN": "1", "MOCK_NOW_DATE": "2026-12-31", "MOCK_NOW_HOUR_UTC": "2026-12-31T23"})
+    assert_equal(r_dry.returncode, 0, r_dry.stderr)
+    assert not hist.exists(), "DRY_RUN must not write usage_history"
+
+    # First delta in Dec (stays below LIMIT=200)
+    case.set_raw("ens4", 1050)
+    r1 = case.run(extra_env={"MOCK_NOW_DATE": "2026-12-31", "MOCK_NOW_HOUR_UTC": "2026-12-31T23"})
+    assert_equal(r1.returncode, 0, r1.stderr)
+    assert hist.exists(), "usage_history should be created"
+    assert oct(hist.stat().st_mode & 0o777) == "0o600", oct(hist.stat().st_mode & 0o777)
+    lines1 = dict(l.split("=", 1) for l in hist.read_text().splitlines() if "=" in l)
+    assert_equal(lines1.get("H:2026-12-31T23"), "50", "first hourly delta")
+    assert_equal(lines1.get("D:2026-12-31"), "50", "first daily delta")
+
+    # Inject corrupted line + >72 hourly + >35 daily lines to verify resilience and retention caps
+    seed = ["GARBAGE_LINE", "H:bad=999", "D:2026-12-01=notnum"]
+    for i in range(80):
+        day = 1 + (i // 24)
+        hr = i % 24
+        seed.append(f"H:2026-10-{day:02d}T{hr:02d}=10")
+    for i in range(40):
+        mo = 9 if i < 20 else 10
+        d = (i % 20) + 1
+        seed.append(f"D:2026-{mo:02d}-{d:02d}=20")
+    seed.extend(hist.read_text().splitlines())
+    hist.write_text("\n".join(seed) + "\n")
+
+    # Cross-month rollover MUST preserve usage_history and accumulate new-month delta safely
+    case.set_raw("ens4", 1080)
+    r2 = case.run(month="2027-01", extra_env={"MOCK_NOW_DATE": "2027-01-01", "MOCK_NOW_HOUR_UTC": "2027-01-01T00"})
+    assert_equal(r2.returncode, 0, r2.stderr)
+    raw_lines = [l for l in hist.read_text().splitlines() if l.strip()]
+    h_lines = [l for l in raw_lines if l.startswith("H:")]
+    d_lines = [l for l in raw_lines if l.startswith("D:")]
+    assert len(h_lines) == 72, f"expected 72 hourly lines, got {len(h_lines)}"
+    assert len(d_lines) == 35, f"expected 35 daily lines, got {len(d_lines)}"
+    parsed = dict(l.split("=", 1) for l in raw_lines if "=" in l)
+    assert_equal(parsed.get("H:2026-12-31T23"), "50", "prior month hourly preserved across rollover")
+    assert_equal(parsed.get("D:2026-12-31"), "50", "prior month daily preserved across rollover")
+    assert_equal(parsed.get("H:2027-01-01T00"), "30", "new month hourly delta")
+    assert_equal(parsed.get("D:2027-01-01"), "30", "new month daily delta")
+    assert_equal(case.xui_active.read_text(), "1", "corrupted history line must not trip fail-closed")
+    assert_equal(parse_state(case.state)["TRIPPED"], "0", "corrupted history line must not trip guard")
+
+
 TESTS = {
     "boot_cross_month": test_boot_cross_month,
     "boot_restore_pending": test_boot_restore_pending,
@@ -815,6 +868,7 @@ TESTS = {
     "calibration_cross_month_and_fail_closed": test_calibration_cross_month_and_fail_closed,
     "daily_checkpoints_write_once_per_day": test_daily_checkpoints_write_once_per_day,
     "calibration_display_mode_ignores_file": test_calibration_display_mode_ignores_file,
+    "usage_history_hourly_daily_and_cross_month": test_usage_history_hourly_daily_and_cross_month,
 }
 
 

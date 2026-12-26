@@ -33,6 +33,23 @@ struct BillingSKUItem: Codable, Identifiable {
     let currency: String?
 }
 
+struct TrafficHistoryPoint: Codable, Identifiable {
+    var id: String { key }
+    let key: String
+    let label: String
+    let full_label: String
+    let gib: Double
+    let is_current: Bool
+}
+
+struct TrafficHistoryData: Codable {
+    let source_24h: String?
+    let source_daily: String?
+    let hourly_24h: [TrafficHistoryPoint]?
+    let daily_7d: [TrafficHistoryPoint]?
+    let daily_30d: [TrafficHistoryPoint]?
+}
+
 struct VPSStatus: Codable {
     let updated_at: String
     let updated_iso: String
@@ -123,6 +140,7 @@ struct VPSStatus: Codable {
     let credit_balance_currency: String?
     let credit_balance_consumed_since: Double?
     let credit_balance_remaining: Double?
+    let traffic_history: TrafficHistoryData?
     let cache_scope: CacheScope?
     let status: String?
     let health_ok: Bool
@@ -1311,9 +1329,18 @@ private struct FooterHeightKey: PreferenceKey {
 
 // MARK: - SwiftUI Views
 
+private enum TrafficRange: String, CaseIterable {
+    case h24 = "24小时"
+    case d7 = "7天"
+    case d30 = "30天"
+}
+
 struct MonitorDashboardView: View {
     @ObservedObject var store: MonitorStore
     @State private var showErrorDetails: Bool = false
+    @State private var showTrafficChart: Bool = true
+    @State private var selectedTrafficRange: TrafficRange = .d7
+    @State private var hoveredBarKey: String? = nil
     @State private var showBillingBreakdown: Bool = false
     @State private var showRawSKUs: Bool = false
     @State private var showGuardrailDetails: Bool = false
@@ -1360,6 +1387,9 @@ struct MonitorDashboardView: View {
                                 errorBanner(errors: s.errors)
                             }
                             trafficCard(s)
+                            if let hist = s.traffic_history {
+                                trafficTrendCard(hist)
+                            }
                             billingCard(s)
                             guardrailGrid(s)
                             actionsCard(s)
@@ -1912,6 +1942,305 @@ struct MonitorDashboardView: View {
                 Spacer()
             }
             .padding(.top, 1)
+        }
+    }
+
+    private func formatVolume(_ gib: Double) -> String {
+        if gib >= 10.0 {
+            return String(format: "%.1f GB", gib)
+        }
+        if gib >= 0.1 {
+            return String(format: "%.2f GB", gib)
+        }
+        if gib > 0.0005 {
+            return "\(max(1, Int(round(gib * 1024.0)))) MB"
+        }
+        return "0 MB"
+    }
+
+    private func formatScaleTick(_ gib: Double) -> String {
+        if gib >= 10.0 {
+            return String(format: "%.0fG", gib)
+        }
+        if gib >= 1.0 {
+            return abs(gib.rounded() - gib) < 0.05
+                ? String(format: "%.0fG", gib)
+                : String(format: "%.1fG", gib)
+        }
+        if gib >= 0.05 {
+            return String(format: "%.0fM", gib * 1024.0)
+        }
+        return "0"
+    }
+
+    private func niceChartMax(_ raw: Double) -> Double {
+        if raw <= 0.01 { return 0.1 }
+        let exp = floor(log10(raw))
+        let base = pow(10.0, exp)
+        let frac = raw / base
+        let nice: Double
+        if frac <= 1.0 { nice = 1.0 }
+        else if frac <= 2.0 { nice = 2.0 }
+        else if frac <= 2.5 { nice = 2.5 }
+        else if frac <= 5.0 { nice = 5.0 }
+        else { nice = 10.0 }
+        return max(0.05, nice * base)
+    }
+
+    private func trafficSourceNote(range: TrafficRange, hist: TrafficHistoryData) -> String {
+        switch range {
+        case .h24:
+            switch hist.source_24h ?? "" {
+            case "vps_live": return "来源：服务器网卡每小时实时累计"
+            case "vps_and_bq": return "来源：服务器网卡实时 + 早期官方账单补齐"
+            case "bq_only": return "来源：官方账单分时段统计（网卡累计中）"
+            default: return "暂未采集到近 24 小时数据"
+            }
+        case .d7, .d30:
+            switch hist.source_daily ?? "" {
+            case "bq_and_live": return "来源：官方账单每日出站 + 今日实时增量"
+            case "vps_live": return "来源：服务器网卡每日累计"
+            case "checkpoints": return "来源：服务器每日节点估算（新周期自动切换实时累计）"
+            default: return "暂未采集到历史数据"
+            }
+        }
+    }
+
+    private func trafficTrendCard(_ hist: TrafficHistoryData) -> some View {
+        let points: [TrafficHistoryPoint] = {
+            switch selectedTrafficRange {
+            case .h24: return hist.hourly_24h ?? []
+            case .d7: return hist.daily_7d ?? []
+            case .d30: return hist.daily_30d ?? []
+            }
+        }()
+        let totalGiB = points.reduce(0.0) { $0 + $1.gib }
+        let peakPoint = points.max(by: { $0.gib < $1.gib })
+        let peakVal = peakPoint?.gib ?? 0.0
+        let niceMax = niceChartMax(peakVal)
+        let selectedPoint = hoveredBarKey.flatMap { key in points.first(where: { $0.key == key }) }
+        let barSpacing: CGFloat = selectedTrafficRange == .d7 ? 8 : (selectedTrafficRange == .h24 ? 2.5 : 2)
+        let barRadius: CGFloat = selectedTrafficRange == .d7 ? 4.5 : (selectedTrafficRange == .h24 ? 2.5 : 2)
+        let plotHeight: CGFloat = 72
+
+        return cardBox {
+            HStack(spacing: 6) {
+                Button {
+                    showTrafficChart.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("用量趋势")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(WidgetPalette.inkPrimary)
+                        Image(systemName: showTrafficChart ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(WidgetPalette.inkTertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if showTrafficChart {
+                    HStack(spacing: 2) {
+                        ForEach(TrafficRange.allCases, id: \.self) { range in
+                            let active = selectedTrafficRange == range
+                            Button {
+                                selectedTrafficRange = range
+                                hoveredBarKey = nil
+                            } label: {
+                                Text(range.rawValue)
+                                    .font(.system(size: 10, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? WidgetPalette.brandBlue : WidgetPalette.inkSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(active ? WidgetPalette.cardBg : Color.clear, in: Capsule())
+                                    .shadow(color: active ? Color.black.opacity(0.06) : Color.clear, radius: 2, x: 0, y: 0.5)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2)
+                    .background(WidgetPalette.tintSurface, in: Capsule())
+                } else {
+                    Text("\(selectedTrafficRange.rawValue) · \(formatVolume(totalGiB))")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WidgetPalette.inkSecondary)
+                }
+            }
+
+            if showTrafficChart {
+                if points.isEmpty {
+                    Text("暂无可用流量历史，等待下一轮采样")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WidgetPalette.inkTertiary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 14)
+                } else {
+                    // Hover inspector / summary KPI row
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if let pt = selectedPoint {
+                            Text("\(pt.full_label)\(pt.is_current ? " · 实时" : "")")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(WidgetPalette.brandBlue)
+                            Spacer()
+                            Text(formatVolume(pt.gib))
+                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(WidgetPalette.brandBlue)
+                        } else {
+                            Text("合计 \(formatVolume(totalGiB))")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(WidgetPalette.inkPrimary)
+                            Spacer()
+                            if let pk = peakPoint, pk.gib > 0 {
+                                Text("峰值 \(pk.label) · \(formatVolume(pk.gib))")
+                                    .font(.system(size: 10))
+                                    .monospacedDigit()
+                                    .foregroundStyle(WidgetPalette.inkSecondary)
+                            } else {
+                                Text("暂无明显出站流量")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(WidgetPalette.inkTertiary)
+                            }
+                        }
+                    }
+
+                    // Plot area + right Y-axis labels
+                    HStack(alignment: .bottom, spacing: 5) {
+                        ZStack(alignment: .bottom) {
+                            VStack(spacing: 0) {
+                                Rectangle()
+                                    .fill(WidgetPalette.hairline.opacity(0.75))
+                                    .frame(height: 0.6)
+                                Spacer()
+                                Rectangle()
+                                    .fill(WidgetPalette.hairline.opacity(0.55))
+                                    .frame(height: 0.6)
+                                Spacer()
+                                Rectangle()
+                                    .fill(WidgetPalette.hairline.opacity(0.9))
+                                    .frame(height: 0.8)
+                            }
+                            .frame(height: plotHeight)
+
+                            HStack(alignment: .bottom, spacing: barSpacing) {
+                                ForEach(points) { pt in
+                                    let isHovered = hoveredBarKey == pt.key
+                                    let isPeak = peakVal > 0 && pt.key == peakPoint?.key
+                                    let dimmed = hoveredBarKey != nil && !isHovered
+                                    let barH: CGFloat = pt.gib > 0
+                                        ? max(3.5, plotHeight * CGFloat(min(1.0, pt.gib / niceMax)))
+                                        : 2.5
+
+                                    ZStack(alignment: .bottom) {
+                                        Color.clear
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        if pt.gib > 0 {
+                                            ZStack(alignment: .top) {
+                                                RoundedRectangle(cornerRadius: barRadius)
+                                                    .fill(
+                                                        LinearGradient(
+                                                            stops: [
+                                                                .init(color: isHovered ? WidgetPalette.barSkyStart : WidgetPalette.barSkyMid1, location: 0.0),
+                                                                .init(color: WidgetPalette.barSkyMid2, location: 0.55),
+                                                                .init(color: WidgetPalette.barSkyEnd, location: 1.0),
+                                                            ],
+                                                            startPoint: .top,
+                                                            endPoint: .bottom
+                                                        )
+                                                    )
+                                                RoundedRectangle(cornerRadius: barRadius)
+                                                    .fill(
+                                                        LinearGradient(
+                                                            colors: [Color.white.opacity(isHovered ? 0.42 : 0.24), Color.clear],
+                                                            startPoint: .top,
+                                                            endPoint: .center
+                                                        )
+                                                    )
+                                            }
+                                            .frame(height: barH)
+                                            .opacity(dimmed ? 0.42 : 1.0)
+                                            .shadow(
+                                                color: (isHovered || (hoveredBarKey == nil && isPeak))
+                                                    ? WidgetPalette.brandBlue.opacity(isHovered ? 0.36 : 0.20)
+                                                    : Color.clear,
+                                                radius: isHovered ? 4 : 2.5,
+                                                x: 0,
+                                                y: 1
+                                            )
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 1.5)
+                                                .fill(isHovered ? WidgetPalette.brandSoftBorder : WidgetPalette.tintSurface)
+                                                .frame(height: barH)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: plotHeight)
+                                    .contentShape(Rectangle())
+                                    .onHover { hovering in
+                                        if hovering {
+                                            hoveredBarKey = pt.key
+                                        } else if hoveredBarKey == pt.key {
+                                            hoveredBarKey = nil
+                                        }
+                                    }
+                                    .onTapGesture {
+                                        hoveredBarKey = (hoveredBarKey == pt.key ? nil : pt.key)
+                                    }
+                                }
+                            }
+                            .frame(height: plotHeight)
+                        }
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(formatScaleTick(niceMax))
+                            Spacer()
+                            Text(formatScaleTick(niceMax / 2.0))
+                            Spacer()
+                            Text("0")
+                        }
+                        .font(.system(size: 8.5, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(WidgetPalette.inkTertiary)
+                        .frame(width: 26, height: plotHeight)
+                    }
+
+                    // X-axis labels
+                    HStack(spacing: barSpacing) {
+                        if selectedTrafficRange == .d7 {
+                            ForEach(points) { pt in
+                                Text(pt.is_current ? "今日" : pt.label)
+                                    .font(.system(size: 9, weight: hoveredBarKey == pt.key || pt.is_current ? .semibold : .regular))
+                                    .foregroundStyle(hoveredBarKey == pt.key ? WidgetPalette.brandBlue : WidgetPalette.inkTertiary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        } else {
+                            let idxs = selectedTrafficRange == .h24 ? [0, 6, 12, 18, points.count - 1] : [0, 10, 20, points.count - 1]
+                            let validIdxs = idxs.filter { $0 >= 0 && $0 < points.count }
+                            ForEach(Array(validIdxs.enumerated()), id: \.offset) { pos, idx in
+                                let pt = points[idx]
+                                let txt = pt.is_current ? (selectedTrafficRange == .h24 ? "现在" : "今日") : pt.label
+                                Text(txt)
+                                    .font(.system(size: 9, weight: pt.is_current ? .medium : .regular))
+                                    .foregroundStyle(WidgetPalette.inkTertiary)
+                                if pos < validIdxs.count - 1 {
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.trailing, 31)
+
+                    Text(trafficSourceNote(range: selectedTrafficRange, hist: hist))
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(WidgetPalette.inkTertiary)
+                }
+            }
         }
     }
 
@@ -2663,7 +2992,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func preferredMaxHeight() -> CGFloat {
         let screenH = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
-        return min(680, max(480, floor(screenH - 90)))
+        return min(760, max(500, floor(screenH - 72)))
     }
 
     private func clampedPopoverHeight() -> CGFloat {

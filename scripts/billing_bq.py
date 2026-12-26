@@ -768,6 +768,271 @@ GROUP BY 1
     }
 
 
+_CN_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def query_traffic_history(
+    table_fqn: str,
+    project_id: str = "",
+    query_project: str = "",
+    days: int = 35,
+    gcloud_bin: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
+    run_cmd_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> dict[str, Any]:
+    """Query Standard Tier egress buckets over the last `days` for chart backfill."""
+    table = validate_table_fqn(table_fqn)
+    q_proj = query_project or project_id or table.split(".", 1)[0]
+    eff_env = dict(env if env is not None else os.environ)
+    eff_gcloud = gcloud_bin or find_gcloud()
+    now_u = datetime.now(timezone.utc)
+    span = max(7, min(60, int(days)))
+    window_start = (now_u - timedelta(days=span + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    part_start = (now_u - timedelta(days=span + 3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sql = f"""
+SELECT
+  FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', usage_start_time) AS usage_start_time,
+  FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', usage_end_time) AS usage_end_time,
+  IFNULL(sku.description, '') AS sku_description,
+  IFNULL(usage.unit, '') AS usage_unit,
+  IFNULL(usage.pricing_unit, '') AS pricing_unit,
+  SUM(IFNULL(usage.amount, 0)) AS usage_amount,
+  SUM(IFNULL(usage.amount_in_pricing_units, 0)) AS usage_pricing_amount
+FROM `{table}`
+WHERE _PARTITIONTIME >= TIMESTAMP(@part_start)
+  AND usage_end_time >= TIMESTAMP(@window_start)
+  AND (@proj = '' OR IFNULL(project.id, '') = @proj)
+  AND LOWER(IFNULL(usage.unit, '')) IN ('byte', 'bytes')
+GROUP BY 1, 2, 3, 4, 5
+""".strip()
+    params = [
+        _build_param("part_start", "STRING", part_start),
+        _build_param("window_start", "STRING", window_start),
+        _build_param("proj", "STRING", project_id or ""),
+    ]
+    status, rows, err = _bq_query(q_proj, sql, params, eff_gcloud, eff_env, run_cmd_fn=run_cmd_fn)
+    if status != "ok":
+        return {"status": status, "error": err, "buckets": []}
+    merged: dict[tuple[str, str], int] = {}
+    for row in rows:
+        desc = str(row.get("sku_description") or "").lower()
+        if not _is_standard_internet_egress(desc):
+            continue
+        b = usage_to_bytes(
+            row.get("usage_amount"),
+            str(row.get("usage_unit") or ""),
+            row.get("usage_pricing_amount"),
+            str(row.get("pricing_unit") or ""),
+        )
+        if b is None or b <= 0:
+            continue
+        s_ts = str(row.get("usage_start_time") or "").strip()
+        e_ts = str(row.get("usage_end_time") or "").strip()
+        if not s_ts or not e_ts:
+            continue
+        key = (s_ts, e_ts)
+        merged[key] = merged.get(key, 0) + b
+    buckets = [
+        {"start": s_ts, "end": e_ts, "bytes": val}
+        for (s_ts, e_ts), val in sorted(merged.items())
+    ]
+    return {"status": "ok", "buckets": buckets}
+
+
+def build_traffic_history(
+    now_local: datetime,
+    vps_hourly_utc: Optional[dict[str, int]] = None,
+    vps_daily_utc: Optional[dict[str, int]] = None,
+    daily_checkpoints_pt: Optional[dict[str, tuple[int, Optional[int]]]] = None,
+    live_used_bytes: Optional[int] = None,
+    checkpoints_month_pt: str = "",
+    current_month_pt: str = "",
+    bq_egress_buckets: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Build local-timezone 24h / 7d / 30d traffic bar series from VPS and optional BigQuery data."""
+    local_tz = now_local.tzinfo or timezone.utc
+    vps_h_in = vps_hourly_utc or {}
+    vps_d_in = vps_daily_utc or {}
+    cps_in = daily_checkpoints_pt or {}
+    bq_in = bq_egress_buckets or []
+
+    # 1. Convert VPS UTC hourly/daily maps to local timezone keys.
+    vps_local_hourly: dict[str, float] = {}
+    for key, val in vps_h_in.items():
+        if not isinstance(val, int) or val < 0:
+            continue
+        try:
+            dt_u = datetime.strptime(key, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        lkey = dt_u.astimezone(local_tz).strftime("%Y-%m-%dT%H")
+        vps_local_hourly[lkey] = vps_local_hourly.get(lkey, 0.0) + float(val)
+
+    vps_daily_from_hourly: dict[str, float] = {}
+    for lkey, val in vps_local_hourly.items():
+        dkey = lkey[:10]
+        vps_daily_from_hourly[dkey] = vps_daily_from_hourly.get(dkey, 0.0) + val
+
+    vps_daily_from_daily: dict[str, float] = {}
+    for key, val in vps_d_in.items():
+        if not isinstance(val, int) or val < 0:
+            continue
+        try:
+            dt_u = datetime.strptime(key, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        dkey = dt_u.astimezone(local_tz).strftime("%Y-%m-%d")
+        vps_daily_from_daily[dkey] = vps_daily_from_daily.get(dkey, 0.0) + float(val)
+
+    vps_daily_local: dict[str, float] = dict(vps_daily_from_daily)
+    for dkey, val in vps_daily_from_hourly.items():
+        # Prefer summed hourly bytes when hourly data exists for a day, keeping max if daily started earlier.
+        vps_daily_local[dkey] = max(vps_daily_local.get(dkey, 0.0), val)
+
+    # 2. Optional fallback diffs from PT daily_checkpoints for days without VPS history.
+    cp_daily: dict[str, float] = {}
+    if cps_in and (not current_month_pt or not checkpoints_month_pt or checkpoints_month_pt == current_month_pt):
+        parsed_cps: list[tuple[datetime, str, int]] = []
+        for date_str, entry in sorted(cps_in.items()):
+            if not _DATE_RE.match(date_str):
+                continue
+            used_val = entry[0] if isinstance(entry, (tuple, list)) else entry
+            if not isinstance(used_val, int) or used_val < 0:
+                continue
+            try:
+                y, m, d = (int(x) for x in date_str.split("-"))
+                dt_pt = datetime(y, m, d, 0, 0, 0, tzinfo=BILLING_TZ)
+                parsed_cps.append((dt_pt, date_str, used_val))
+            except ValueError:
+                continue
+        for idx in range(len(parsed_cps) - 1):
+            dt1, _, u1 = parsed_cps[idx]
+            dt2, _, u2 = parsed_cps[idx + 1]
+            if (dt2.date() - dt1.date()).days == 1 and u2 >= u1:
+                cp_daily[dt1.strftime("%Y-%m-%d")] = float(u2 - u1)
+        if parsed_cps and isinstance(live_used_bytes, int) and live_used_bytes >= parsed_cps[-1][2]:
+            today_str = now_local.strftime("%Y-%m-%d")
+            cp_daily.setdefault(today_str, float(live_used_bytes - parsed_cps[-1][2]))
+
+    used_cp_fallback = False
+    for dkey, val in cp_daily.items():
+        if dkey not in vps_daily_local:
+            vps_daily_local[dkey] = val
+            used_cp_fallback = True
+
+    # 3. Distribute BigQuery egress buckets proportionally across local hours & dates.
+    bq_local_hourly: dict[str, float] = {}
+    bq_local_daily: dict[str, float] = {}
+    for bucket in bq_in:
+        if not isinstance(bucket, dict):
+            continue
+        raw_b = bucket.get("bytes")
+        try:
+            b_bytes = float(raw_b)
+        except (TypeError, ValueError):
+            continue
+        if b_bytes <= 0:
+            continue
+        s_dt = parse_rfc3339(bucket.get("start"))
+        e_dt = parse_rfc3339(bucket.get("end"))
+        if s_dt is None:
+            continue
+        if e_dt is None or e_dt <= s_dt:
+            l_dt = s_dt.astimezone(local_tz)
+            hkey = l_dt.strftime("%Y-%m-%dT%H")
+            dkey = l_dt.strftime("%Y-%m-%d")
+            bq_local_hourly[hkey] = bq_local_hourly.get(hkey, 0.0) + b_bytes
+            bq_local_daily[dkey] = bq_local_daily.get(dkey, 0.0) + b_bytes
+            continue
+        total_sec = (e_dt - s_dt).total_seconds()
+        s_local = s_dt.astimezone(local_tz)
+        e_local = e_dt.astimezone(local_tz)
+        cur = s_local.replace(minute=0, second=0, microsecond=0)
+        while cur < e_local:
+            nxt = cur + timedelta(hours=1)
+            ov_start = max(s_dt, cur.astimezone(timezone.utc))
+            ov_end = min(e_dt, nxt.astimezone(timezone.utc))
+            ov_sec = (ov_end - ov_start).total_seconds()
+            if ov_sec > 0:
+                share = b_bytes * (ov_sec / total_sec)
+                hkey = cur.strftime("%Y-%m-%dT%H")
+                dkey = cur.strftime("%Y-%m-%d")
+                bq_local_hourly[hkey] = bq_local_hourly.get(hkey, 0.0) + share
+                bq_local_daily[dkey] = bq_local_daily.get(dkey, 0.0) + share
+            cur = nxt
+
+    # 4. Build 24-hour series (VPS live preferred per hour, BigQuery backfill for earlier hours).
+    cur_hour = now_local.replace(minute=0, second=0, microsecond=0)
+    hourly_24h: list[dict[str, Any]] = []
+    vps_hits = 0
+    bq_hits = 0
+    for offset in range(23, -1, -1):
+        slot = cur_hour - timedelta(hours=offset)
+        hkey = slot.strftime("%Y-%m-%dT%H")
+        if hkey in vps_local_hourly:
+            val_b = vps_local_hourly[hkey]
+            vps_hits += 1
+        elif hkey in bq_local_hourly:
+            val_b = bq_local_hourly[hkey]
+            bq_hits += 1
+        else:
+            val_b = 0.0
+        hourly_24h.append({
+            "key": hkey,
+            "label": slot.strftime("%H:00"),
+            "full_label": f"{slot.month}/{slot.day} {slot.hour:02d}:00",
+            "gib": round(val_b / float(GIB), 4),
+            "is_current": offset == 0,
+        })
+    if vps_hits >= 24 or (vps_hits > 0 and bq_hits == 0):
+        source_24h = "vps_live"
+    elif vps_hits > 0 and bq_hits > 0:
+        source_24h = "vps_and_bq"
+    elif bq_hits > 0:
+        source_24h = "bq_only"
+    else:
+        source_24h = "empty"
+
+    # 5. Build 30-day and 7-day series.
+    today_date = now_local.date()
+    today_str = today_date.strftime("%Y-%m-%d")
+    has_bq_daily = bool(bq_local_daily)
+    daily_30d: list[dict[str, Any]] = []
+    for offset in range(29, -1, -1):
+        day_d = today_date - timedelta(days=offset)
+        dkey = day_d.strftime("%Y-%m-%d")
+        if has_bq_daily:
+            if dkey == today_str:
+                val_b = max(bq_local_daily.get(dkey, 0.0), vps_daily_local.get(dkey, 0.0))
+            else:
+                val_b = bq_local_daily.get(dkey, 0.0)
+        else:
+            val_b = vps_daily_local.get(dkey, 0.0)
+        daily_30d.append({
+            "key": dkey,
+            "label": f"{day_d.month}/{day_d.day}",
+            "full_label": f"{day_d.month}/{day_d.day} {_CN_WEEKDAYS[day_d.weekday()]}",
+            "gib": round(val_b / float(GIB), 4),
+            "is_current": dkey == today_str,
+        })
+    if has_bq_daily:
+        source_daily = "bq_and_live"
+    elif vps_h_in or vps_d_in:
+        source_daily = "vps_live"
+    elif used_cp_fallback:
+        source_daily = "checkpoints"
+    else:
+        source_daily = "empty"
+
+    return {
+        "source_24h": source_24h,
+        "source_daily": source_daily,
+        "hourly_24h": hourly_24h,
+        "daily_7d": daily_30d[-7:],
+        "daily_30d": daily_30d,
+    }
+
+
 def usage_to_bytes(usage_amount: Any, usage_unit: str, usage_pricing_amount: Any = 0.0, pricing_unit: str = "") -> Optional[int]:
     """Convert BigQuery byte-volume usage units to integer bytes. Rejects non-volume units."""
     for amount, unit in ((usage_amount, usage_unit), (usage_pricing_amount, pricing_unit)):

@@ -12,6 +12,7 @@ STATE_FILE="/var/lib/gcp-egress-guard/state"
 SENTINEL_FILE="/var/lib/gcp-egress-guard/initialized"
 DAILY_CHECKPOINTS_FILE="/var/lib/gcp-egress-guard/daily_checkpoints"
 CALIBRATION_FILE="/var/lib/gcp-egress-guard/calibration"
+USAGE_HISTORY_FILE=""
 LOCK_FILE="/run/gcp-egress-guard.lock"
 UNLOCK_FLAG="/etc/gcp-egress-guard.unlock"
 # Google Cloud billing months roll over at midnight US Pacific Time, NOT UTC.
@@ -51,6 +52,7 @@ if [ -e "$CONF_FILE" ] || [ -L "$CONF_FILE" ]; then
       SENTINEL_FILE)               SENTINEL_FILE="$cv" ;;
       DAILY_CHECKPOINTS_FILE)      [ -n "$cv" ] && DAILY_CHECKPOINTS_FILE="$cv" ;;
       CALIBRATION_FILE)            [ -n "$cv" ] && CALIBRATION_FILE="$cv" ;;
+      USAGE_HISTORY_FILE)          [ -n "$cv" ] && USAGE_HISTORY_FILE="$cv" ;;
       LOCK_FILE)                   LOCK_FILE="$cv" ;;
       UNLOCK_FLAG)                 UNLOCK_FLAG="$cv" ;;
       BILLING_TZ)                  [ -n "$cv" ] && BILLING_TZ="$cv" ;;
@@ -62,6 +64,7 @@ fi
 
 [ -n "$ENV_WARN_BYTES" ] && WARN_BYTES="$ENV_WARN_BYTES"
 [ -n "$ENV_LIMIT_BYTES" ] && LIMIT_BYTES="$ENV_LIMIT_BYTES"
+[ -n "$USAGE_HISTORY_FILE" ] || USAGE_HISTORY_FILE="$(dirname "$STATE_FILE")/usage_history"
 
 is_uint() {
   [[ "${1:-}" =~ ^(0|[1-9][0-9]{0,17})$ ]]
@@ -129,6 +132,8 @@ fi
 
 NOW_MONTH="$(TZ="$BILLING_TZ" date +%Y-%m)"
 NOW_DATE="$(TZ="$BILLING_TZ" date +%Y-%m-%d)"
+NOW_HOUR_UTC="$(date -u +%Y-%m-%dT%H)"
+NOW_DAY_UTC="$(date -u +%Y-%m-%d)"
 NOW_EPOCH="$(date +%s)"
 NOW_BOOT="$(cat /proc/sys/kernel/random/boot_id)"
 
@@ -265,6 +270,51 @@ update_daily_checkpoints_atomic() {
   } > "$tmp"
   sync "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$DAILY_CHECKPOINTS_FILE"
+}
+
+update_usage_history_atomic() {
+  [ "$DRY_RUN" = "1" ] && return 0
+  local hour_key="$1" day_key="$2" delta="$3"
+  is_uint "$delta" || return 0
+  [ -L "$USAGE_HISTORY_FILE" ] && return 0
+  if [ -e "$USAGE_HISTORY_FILE" ] && [ ! -f "$USAGE_HISTORY_FILE" ]; then
+    return 0
+  fi
+  if [ "$delta" = "0" ] && [ -f "$USAGE_HISTORY_FILE" ]; then
+    if grep -q "^H:${hour_key}=" "$USAGE_HISTORY_FILE" 2>/dev/null && \
+       grep -q "^D:${day_key}=" "$USAGE_HISTORY_FILE" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  mkdir -p "$(dirname "$USAGE_HISTORY_FILE")" 2>/dev/null || return 0
+  local raw_tmp out_tmp
+  raw_tmp="$(mktemp "${USAGE_HISTORY_FILE}.raw.XXXXXX" 2>/dev/null)" || return 0
+  out_tmp="$(mktemp "${USAGE_HISTORY_FILE}.tmp.XXXXXX" 2>/dev/null)" || { rm -f "$raw_tmp"; return 0; }
+  chmod 600 "$raw_tmp" "$out_tmp"
+  if [ -f "$USAGE_HISTORY_FILE" ]; then
+    awk -F'=' -v hk="H:${hour_key}" -v dk="D:${day_key}" -v d="$delta" '
+      BEGIN { h_found=0; d_found=0 }
+      NF==2 && ($1 ~ /^H:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]$/ || $1 ~ /^D:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) && $2 ~ /^(0|[1-9][0-9]*)$/ {
+        vals[$1] += ($2 + 0)
+      }
+      END {
+        vals[hk] += (d + 0)
+        vals[dk] += (d + 0)
+        for (k in vals) {
+          printf "%s=%.0f\n", k, vals[k]
+        }
+      }
+    ' "$USAGE_HISTORY_FILE" > "$raw_tmp" 2>/dev/null || { rm -f "$raw_tmp" "$out_tmp"; return 0; }
+  else
+    printf 'H:%s=%s\nD:%s=%s\n' "$hour_key" "$delta" "$day_key" "$delta" > "$raw_tmp"
+  fi
+  {
+    grep '^H:' "$raw_tmp" | sort | tail -n 72 || true
+    grep '^D:' "$raw_tmp" | sort | tail -n 35 || true
+  } > "$out_tmp"
+  rm -f "$raw_tmp"
+  sync "$out_tmp" 2>/dev/null || true
+  mv -f "$out_tmp" "$USAGE_HISTORY_FILE"
 }
 
 reset_month_calibration_files() {
@@ -506,6 +556,7 @@ is_uint "$RAW" || {
 
 STATE_MONTH="$NOW_MONTH"
 USED_BYTES=0
+DELTA_BYTES=0
 WARNED=0
 TRIPPED=0
 LAST_RAW="$RAW"
@@ -522,11 +573,14 @@ elif [[ "$NOW_MONTH" < "$S_MONTH" ]]; then
   logger -t gcp-egress-guard -p user.warning "Clock rollback detected: state=$S_MONTH now=$NOW_MONTH; keeping state"
   if [ -n "$S_IFACE" ] && [ "$S_IFACE" != "$IFACE" ]; then
     USED_BYTES="$S_USED"
+    DELTA_BYTES=0
     logger -t gcp-egress-guard -p user.warning "Interface changed from $S_IFACE to $IFACE; resetting delta baseline without adding counters"
   elif [ "$S_BOOT" = "$NOW_BOOT" ] && [ "$RAW" -ge "$S_LAST_RAW" ]; then
-    USED_BYTES=$((S_USED + RAW - S_LAST_RAW))
+    DELTA_BYTES=$((RAW - S_LAST_RAW))
+    USED_BYTES=$((S_USED + DELTA_BYTES))
   else
-    USED_BYTES=$((S_USED + RAW))
+    DELTA_BYTES="$RAW"
+    USED_BYTES=$((S_USED + DELTA_BYTES))
   fi
   WARNED="$S_WARNED"
   TRIPPED="$S_TRIPPED"
@@ -536,7 +590,8 @@ elif [[ "$NOW_MONTH" > "$S_MONTH" ]]; then
   [ "$DRY_RUN" = "1" ] || rm -f "$UNLOCK_FLAG"
   reset_month_calibration_files "$NOW_MONTH"
   if { [ -z "$S_IFACE" ] || [ "$S_IFACE" = "$IFACE" ]; } && [ "$S_BOOT" = "$NOW_BOOT" ] && [ "$RAW" -ge "$S_LAST_RAW" ]; then
-    USED_BYTES=$((RAW - S_LAST_RAW))
+    DELTA_BYTES=$((RAW - S_LAST_RAW))
+    USED_BYTES="$DELTA_BYTES"
   fi
   if [ "$S_TRIPPED" = "1" ] || [ "$S_RESTORE_PENDING" = "1" ]; then
     NEED_RESTORE=1
@@ -545,11 +600,14 @@ elif [[ "$NOW_MONTH" > "$S_MONTH" ]]; then
 else
   if [ -n "$S_IFACE" ] && [ "$S_IFACE" != "$IFACE" ]; then
     USED_BYTES="$S_USED"
+    DELTA_BYTES=0
     logger -t gcp-egress-guard -p user.warning "Interface changed from $S_IFACE to $IFACE; resetting delta baseline without adding counters"
   elif [ "$S_BOOT" = "$NOW_BOOT" ] && [ "$RAW" -ge "$S_LAST_RAW" ]; then
-    USED_BYTES=$((S_USED + RAW - S_LAST_RAW))
+    DELTA_BYTES=$((RAW - S_LAST_RAW))
+    USED_BYTES=$((S_USED + DELTA_BYTES))
   else
-    USED_BYTES=$((S_USED + RAW))
+    DELTA_BYTES="$RAW"
+    USED_BYTES=$((S_USED + DELTA_BYTES))
   fi
   WARNED="$S_WARNED"
   TRIPPED="$S_TRIPPED"
@@ -561,6 +619,7 @@ fi
 if [ "$CLOCK_ROLLBACK" -eq 0 ]; then
   read_calibration "$STATE_MONTH" "$USED_BYTES"
   update_daily_checkpoints_atomic "$STATE_MONTH" "$USED_BYTES" "$NOW_DATE" "$NOW_EPOCH"
+  update_usage_history_atomic "$NOW_HOUR_UTC" "$NOW_DAY_UTC" "$DELTA_BYTES" || true
 fi
 EFFECTIVE_USED_BYTES=$((USED_BYTES - CAL_EFFECTIVE_EXEMPT + CAL_SHARED_EXTRA))
 if [ "$EFFECTIVE_USED_BYTES" -lt 0 ]; then

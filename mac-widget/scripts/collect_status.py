@@ -291,7 +291,27 @@ def write_vps_calibration(
     return True, ""
 
 
-BILLING_CACHE_SCHEMA_VERSION = 3
+def parse_usage_history_text(lines: list[str]) -> tuple[dict[str, int], dict[str, int]]:
+    hourly: dict[str, int] = {}
+    daily: dict[str, int] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not v.isdigit():
+            continue
+        val = int(v)
+        if k.startswith("H:") and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}", k[2:]):
+            hourly[k[2:]] = val
+        elif k.startswith("D:") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", k[2:]):
+            daily[k[2:]] = val
+    return hourly, daily
+
+
+BILLING_CACHE_SCHEMA_VERSION = 4
 
 
 def read_billing_cache(cache_path: Path) -> Optional[dict]:
@@ -509,6 +529,8 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
         "sudo cat /var/lib/gcp-egress-guard/daily_checkpoints 2>/dev/null || true; "
         "echo '---CALIBRATION---'; "
         "sudo cat /var/lib/gcp-egress-guard/calibration 2>/dev/null || true; "
+        "echo '---HISTORY---'; "
+        "sudo cat /var/lib/gcp-egress-guard/usage_history 2>/dev/null || true; "
         "echo '---MEM---'; "
         "free -m; "
         "echo '---SVC---'; "
@@ -563,6 +585,8 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
         "state_error": "state corrupt: missing state section",
         "checkpoints_month": "",
         "daily_checkpoints": {},
+        "vps_hourly_utc": {},
+        "vps_daily_utc": {},
         "vps_calibration": None,
         "vps_calibration_mode": "",
         "vps_calibration_max_exempt_ratio": "",
@@ -571,6 +595,7 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
     state_output = []
     checkpoint_lines: list[str] = []
     calibration_lines: list[str] = []
+    history_lines: list[str] = []
     state_rc = None
     section = ""
     for raw_line in out.splitlines():
@@ -586,6 +611,9 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
             continue
         if line == "---CALIBRATION---":
             section = "CALIBRATION"
+            continue
+        if line == "---HISTORY---":
+            section = "HISTORY"
             continue
         if line == "---MEM---":
             section = "MEM"
@@ -621,6 +649,8 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
             checkpoint_lines.append(line)
         elif section == "CALIBRATION":
             calibration_lines.append(line)
+        elif section == "HISTORY":
+            history_lines.append(line)
         elif section == "MEM":
             if line.startswith(("Mem:", "Swap:")):
                 parts = re.split(r"\s+", line)
@@ -672,8 +702,11 @@ def fetch_vps_ssh(default_warn_bytes: int, default_limit_bytes: int) -> dict:
             "state_error": "",
         })
     cp_month, cp_map = parse_checkpoints_text(checkpoint_lines)
+    vps_hourly_utc, vps_daily_utc = parse_usage_history_text(history_lines)
     info["checkpoints_month"] = cp_month
     info["daily_checkpoints"] = cp_map
+    info["vps_hourly_utc"] = vps_hourly_utc
+    info["vps_daily_utc"] = vps_daily_utc
     info["vps_calibration"] = parse_calibration_text(calibration_lines)
     return info
 
@@ -877,6 +910,7 @@ def main() -> int:
             "credit_balance_currency": "",
             "credit_balance_consumed_since": None,
             "credit_balance_remaining": None,
+            "traffic_history": None,
             "status": "unknown",
             "health_ok": False,
             "alerts": ["尚未运行 deploy.sh 完成初始化配置"],
@@ -1037,11 +1071,14 @@ def main() -> int:
     billing_cache_dirty = False
     cutoff_cache: dict = {}
     credit_since_cache: dict = {}
+    traffic_history_cache: dict = {}
     if isinstance(cached_billing, dict) and cached_billing.get("month_pt") == current_billing_month and cached_billing.get("table") == bq_table:
         if isinstance(cached_billing.get("cutoff_cache"), dict):
             cutoff_cache = dict(cached_billing["cutoff_cache"])
         if isinstance(cached_billing.get("credit_since_cache"), dict):
             credit_since_cache = dict(cached_billing["credit_since_cache"])
+        if isinstance(cached_billing.get("traffic_history_cache"), dict):
+            traffic_history_cache = dict(cached_billing["traffic_history_cache"])
     if not bq_table:
         billing_summary = {
             "status": "error" if bq_config_error else "not_configured",
@@ -1055,6 +1092,7 @@ def main() -> int:
             billing_summary.setdefault("synced_at", now_utc.isoformat())
             billing_summary["cutoff_cache"] = cutoff_cache
             billing_summary["credit_since_cache"] = credit_since_cache
+            billing_summary["traffic_history_cache"] = traffic_history_cache
             billing_cache_dirty = True
     elif cached_billing is not None and cached_billing.get("month_pt") == current_billing_month and cached_billing.get("table") == bq_table:
         billing_summary = dict(cached_billing)
@@ -1239,6 +1277,50 @@ def main() -> int:
                         credit_balance_remaining = round(parsed_bal, 2)
         except Exception:
             pass
+
+    # Build 24h / 7d / 30d traffic history (VPS live ledger + optional BigQuery backfill).
+    bq_hist_buckets: list[dict] = []
+    if billing_source == "bigquery" and bq_table and billing_mod is not None:
+        hist_res = None
+        if not args.sync_billing and traffic_history_cache.get("status") == "ok" and isinstance(traffic_history_cache.get("buckets"), list):
+            hist_res = traffic_history_cache
+        else:
+            try:
+                hist_res = billing_mod.query_traffic_history(
+                    bq_table,
+                    project_id=project_id,
+                    query_project=project_id,
+                    days=35,
+                    gcloud_bin=GCLOUD_BIN,
+                    env=ENV,
+                    run_cmd_fn=run_cmd,
+                )
+                if hist_res.get("status") == "ok":
+                    traffic_history_cache = dict(hist_res)
+                    billing_summary["traffic_history_cache"] = traffic_history_cache
+                    billing_cache_dirty = True
+            except Exception:
+                hist_res = traffic_history_cache if traffic_history_cache.get("status") == "ok" else None
+        if hist_res and isinstance(hist_res.get("buckets"), list):
+            bq_hist_buckets = hist_res["buckets"]
+
+    traffic_history = None
+    try:
+        if billing_mod is None:
+            billing_mod = load_billing_module()
+        now_local_for_chart = datetime.now().astimezone()
+        traffic_history = billing_mod.build_traffic_history(
+            now_local_for_chart,
+            vps_hourly_utc=(ssh_data or {}).get("vps_hourly_utc", {}),
+            vps_daily_utc=(ssh_data or {}).get("vps_daily_utc", {}),
+            daily_checkpoints_pt=(ssh_data or {}).get("daily_checkpoints", {}),
+            live_used_bytes=used_bytes if state_ok else None,
+            checkpoints_month_pt=(ssh_data or {}).get("checkpoints_month", ""),
+            current_month_pt=current_billing_month,
+            bq_egress_buckets=bq_hist_buckets,
+        )
+    except Exception:
+        traffic_history = None
 
     if billing_cache_dirty and bq_table:
         try:
@@ -1473,6 +1555,7 @@ def main() -> int:
         "credit_balance_currency": credit_balance_currency,
         "credit_balance_consumed_since": credit_balance_consumed_since,
         "credit_balance_remaining": credit_balance_remaining,
+        "traffic_history": traffic_history,
         "cache_scope": {"project_id": project_id, "zone": zone, "instance_name": instance_name},
         "status": status,
         "health_ok": health_ok,
